@@ -1,9 +1,11 @@
 import * as ImagePicker from 'expo-image-picker';
 import { Redirect } from 'expo-router';
+import { useWildDex } from '@/hooks/useWildDexState';
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 
 export default function Index() {
+  const { hydrated, onboarded } = useWildDex();
   const [checking, setChecking] = useState(true);
   const [recoveredPhoto, setRecoveredPhoto] = useState<string | null>(null);
 
@@ -39,7 +41,8 @@ export default function Index() {
     };
   }, []);
 
-  if (checking) {
+  // Wait for stored settings so returning users are not sent to onboarding.
+  if (checking || !hydrated) {
     return (
       <View
         style={{
@@ -62,6 +65,10 @@ export default function Index() {
         }}
       />
     );
+  }
+
+  if (!onboarded) {
+    return <Redirect href="/(onboarding)" />;
   }
 
   return <Redirect href="/(tabs)/home" />;

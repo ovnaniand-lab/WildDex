@@ -16,6 +16,8 @@ import {
   useState,
 } from 'react';
 
+/** Every AsyncStorage key owned by the app starts with this prefix. */
+const STORAGE_PREFIX = 'wilddex.';
 const DISCOVERY_CATEGORIES_KEY = 'wilddex.discoveryCategories';
 const REGION_KEY = 'wilddex.selectedRegionId';
 const DISCOVERIES_KEY = 'wilddex.discoveries';
@@ -91,6 +93,8 @@ saveDiscoveryCategory: (
   ) => Promise<DiscoveryRecord>;
   hasDiscovery: (speciesId: string) => boolean;
   completeOnboarding: () => Promise<void>;
+  /** Wipes every WildDex key and app-managed photo, and resets in-memory state. */
+  resetLocalData: () => Promise<void>;
 
   regionMode: 'gps' | 'manual';
   selectedCountryCode?: string;
@@ -471,6 +475,39 @@ setDiscoveryCategories(nextCategories);
     await AsyncStorage.setItem(ONBOARDED_KEY, 'true');
   }, []);
 
+  const resetLocalData = useCallback(async () => {
+    // 1. Every persisted WildDex key (includes recently viewed species).
+    const keys = (await AsyncStorage.getAllKeys()).filter((key) =>
+      key.startsWith(STORAGE_PREFIX),
+    );
+    if (keys.length > 0) await AsyncStorage.multiRemove(keys);
+
+    // 2. App-managed photos. A leftover file is harmless, so failures here
+    //    must not block the reset.
+    for (const folder of [DISCOVERY_PHOTO_FOLDER, PROFILE_PHOTO_FOLDER]) {
+      try {
+        const directory = new Directory(Paths.document, folder);
+        if (directory.exists) directory.delete();
+      } catch {
+        // Ignore: the data keys are already gone.
+      }
+    }
+
+    // 3. In-memory state, so the UI matches storage without an app restart.
+    discoveriesRef.current = [];
+    recordsRef.current = [];
+    categoriesRef.current = {};
+    setDiscoveries([]);
+    setDiscoveryRecords([]);
+    setDiscoveryCategories({});
+    setProfile({ nickname: 'Nature Explorer' });
+    setSelectedRegionId(DEFAULT_REGION_ID);
+    setSelectedCountryCode(undefined);
+    setGpsPointState(undefined);
+    setRadiusKmState(DEFAULT_RADIUS_KM);
+    setOnboarded(false);
+  }, []);
+
   const setSelectedCountry = useCallback(async (code: string) => {
     setSelectedCountryCode(code);
     setGpsPointState(undefined);
@@ -513,6 +550,7 @@ setDiscoveryCategories(nextCategories);
     saveDiscoveryRecord,
     hasDiscovery,
     completeOnboarding,
+    resetLocalData,
     regionMode,
     selectedCountryCode,
     gpsPoint,
@@ -538,6 +576,7 @@ setDiscoveryCategories(nextCategories);
     saveDiscoveryRecord,
     hasDiscovery,
     completeOnboarding,
+    resetLocalData,
     regionMode,
     selectedCountryCode,
     gpsPoint,
