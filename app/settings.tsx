@@ -7,34 +7,39 @@ import ScreenHeader from '@/components/ScreenHeader';
 import { CardShadow, Colors, Radius, Spacing, Typography } from '@/constants/theme';
 import { repository } from '@/data/repository';
 import { useWildDex } from '@/hooks/useWildDexState';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 export default function SettingsScreen() {
   const router = useRouter();
-  const { selectedRegionId, discoveries, setRegion } = useWildDex();
+  const { selectedRegionId, discoveries, resetLocalData } = useWildDex();
   const [resetting, setResetting] = useState(false);
   const region = repository.getRegionById(selectedRegionId);
 
-  const resetLocalData = async () => {
+  const performReset = async () => {
     setResetting(true);
     try {
-      await Promise.all(
-  [
-    'wilddex.selectedRegionId',
-    'wilddex.discoveries',
-    'wilddex.onboarded',
-  ].map((key) => AsyncStorage.removeItem(key))
-);
+      await resetLocalData();
+      router.replace('/(onboarding)');
+    } catch {
+      Alert.alert('Reset failed', 'Your data could not be cleared. Please try again.');
     } finally {
       setResetting(false);
-      // Restart flow by going back to Home; on next cold start onboarding shows again.
-      router.replace('/(tabs)/home');
     }
+  };
+
+  const confirmReset = () => {
+    Alert.alert(
+      'Reset all local data?',
+      'This permanently deletes your discoveries, saved photos, profile and region settings from this device.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Reset', style: 'destructive', onPress: () => void performReset() },
+      ],
+    );
   };
 
   return (
@@ -66,11 +71,11 @@ export default function SettingsScreen() {
           label="Replay Onboarding & Reset Local Data"
           variant="secondary"
           loading={resetting}
-          onPress={resetLocalData}
+          onPress={confirmReset}
           accessibilityLabel="Reset all locally stored WildDex data"
         />
         <Text style={styles.warnNote}>
-          ⚠️ This clears your saved region and discoveries on this device only.
+          ⚠️ This clears your discoveries, saved photos, profile and region on this device only.
         </Text>
 
         <Text style={styles.version}>WildDex v0.1.0 · Expo SDK 57 · Phase 1 preview build</Text>
