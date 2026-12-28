@@ -1,30 +1,36 @@
 /**
- * Home Dashboard — greeting, region card, featured wildlife, category
- * shortcuts, discovery statistics and the active challenge preview.
- * All content comes from the Phase-1 preview repository.
+ * Home Dashboard: greeting, region card, personal statistics, recent
+ * discoveries, live encyclopedia rows and the next achievement.
+ * Everything shown is either the user's own data or live GBIF / iNaturalist
+ * data; nothing here is placeholder content.
  */
-import { countryByCode } from '@/src/api/countries';
 import { REGION_IMAGES } from '@/constants/regionImages';
 import CategoryCard from '@/components/CategoryCard';
-import EncyclopediaCard from '@/components/EncyclopediaCard';
 import LiveSpeciesRow, { fetchLiveRow } from '@/components/LiveSpeciesRow';
-import LoadingState from '@/components/LoadingState';
 import PrimaryButton from '@/components/PrimaryButton';
 import ProgressBar from '@/components/ProgressBar';
-import SpeciesCard from '@/components/SpeciesCard';
+import {
+  ACHIEVEMENTS,
+  CATEGORIES,
+  DEFAULT_REGION_ID,
+  getRegionById,
+  regionIdForContinent,
+} from '@/data/catalog';
 import { CardShadow, Colors, Radius, Spacing, Typography } from '@/constants/theme';
-import { repository } from '@/data/repository';
-import type { Challenge, Species, SpeciesCategory } from '@/data/types';
-import { useRepositoryData } from '@/hooks/useRepositories';
 import { useWildDex } from '@/hooks/useWildDexState';
+import { countryByCode } from '@/src/api/countries';
 import { getRecentSpecies, type RecentSpecies } from '@/src/api/encyclopedia';
-import type { EncyclopediaSpecies, RegionContext } from '@/src/api/types';
+import type { RegionContext } from '@/src/api/types';
+import { calculateAchievementProgress, countByCategory } from '@/utils/achievements';
+import { countDiscoveriesInContext, type DiscoveryContext } from '@/utils/regions';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
 import { Link, useRouter } from 'expo-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+
+const RECENT_DISCOVERY_LIMIT = 6;
 
 export default function HomeScreen() {
   const hour = new Date().getHours();
@@ -32,8 +38,7 @@ export default function HomeScreen() {
   const router = useRouter();
   const {
     selectedRegionId,
-    discoveries,
-    hasDiscovery,
+    discoveryRecords,
     regionMode,
     selectedCountryCode,
     gpsPoint,
@@ -41,7 +46,7 @@ export default function HomeScreen() {
     profile,
   } = useWildDex();
 
-  // Phase-2 live region context (manual country or one-shot GPS nearby mode).
+  // Live region context (manual country or one-shot GPS nearby mode).
   const liveRegion: RegionContext | undefined =
     regionMode === 'gps' && gpsPoint
       ? { kind: 'nearby', lat: gpsPoint.lat, lon: gpsPoint.lon, radiusKm }
@@ -58,147 +63,166 @@ export default function HomeScreen() {
     };
   }, []);
 
-  const region = repository.getRegionById(selectedRegionId);
+  const region = getRegionById(selectedRegionId);
   const selectedCountry = countryByCode(selectedCountryCode);
 
-const regionName =
-  regionMode === 'gps' && gpsPoint
-    ? 'Your nearby area'
-    : regionMode === 'manual' && selectedCountry
-      ? selectedCountry.name
-      : region?.name ?? 'Unknown region';
+  const regionName =
+    regionMode === 'gps' && gpsPoint
+      ? 'Your nearby area'
+      : regionMode === 'manual' && selectedCountry
+        ? selectedCountry.name
+        : region?.name ?? 'Unknown region';
 
-const regionDescription =
-  regionMode === 'gps' && gpsPoint
-    ? `Explore species recorded within ${radiusKm} km of your location.`
-    : regionMode === 'manual' && selectedCountry
-      ? `Explore the wildlife and biodiversity of ${selectedCountry.name}.`
-      : region?.blurb ?? 'Discover the wildlife and biodiversity of your region.';
+  const regionDescription =
+    regionMode === 'gps' && gpsPoint
+      ? `Explore species recorded within ${radiusKm} km of your location.`
+      : regionMode === 'manual' && selectedCountry
+        ? `Explore the wildlife and biodiversity of ${selectedCountry.name}.`
+        : region?.blurb ?? 'Discover the wildlife and biodiversity of your region.';
 
-  const categoriesState = useRepositoryData<SpeciesCategory[]>(() => repository.getCategories(), []);
-  const featuredState = useRepositoryData<Species[]>(() => repository.getFeaturedSpecies(), []);
-  const challengeState = useRepositoryData<Challenge>(() => repository.getChallenge(), []);
-  const regionSpeciesState = useRepositoryData<Species[]>(
-    () => repository.getSpecies({ regionId: selectedRegionId }),
-    [selectedRegionId],
+  // Personal statistics, all derived from the user's own records.
+  const discoveredCount = discoveryRecords.length;
+  const categoriesFound = countByCategory(discoveryRecords).size;
+  const thisMonthCount = useMemo(() => {
+    const now = new Date();
+    return discoveryRecords.filter((record) => {
+      const date = new Date(record.date);
+      return date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth();
+    }).length;
+  }, [discoveryRecords]);
+
+  const discoveryContext: DiscoveryContext =
+    regionMode === 'gps' && gpsPoint
+      ? { kind: 'nearby', point: gpsPoint, radiusKm }
+      : regionMode === 'manual' && selectedCountryCode
+        ? { kind: 'country', countryCode: selectedCountryCode }
+        : { kind: 'preset', regionId: selectedRegionId };
+  const discoveriesHere = countDiscoveriesInContext(discoveryRecords, discoveryContext);
+
+  const recentDiscoveries = useMemo(
+    () =>
+      [...discoveryRecords]
+        .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+        .slice(0, RECENT_DISCOVERY_LIMIT),
+    [discoveryRecords],
   );
 
-  const regionSpecies = regionSpeciesState.data ?? [];
-  const discoveredCount = discoveries.length;
-  const regionProgress = regionSpecies.length > 0 ? regionSpecies.filter((s) => hasDiscovery(s.id)).length : 0;
-  const imageRegionByContinent: Record<string, string> = {
-  Europe: 'western-europe',
-  'South America': 'amazon-basin',
-  Africa: 'east-african-savanna',
-  'North America': 'boreal-canada',
-  Asia: 'southeast-asia',
-  Oceania: 'australian-bush',
-};
+  const nextAchievement = calculateAchievementProgress(ACHIEVEMENTS, discoveryRecords).find(
+    (achievement) => !achievement.unlocked,
+  );
 
-const imageRegionKey =
-  regionMode === 'manual' && selectedCountry
-    ? imageRegionByContinent[selectedCountry.continent]
-    : selectedRegionId;
-
-const regionImage =
-  REGION_IMAGES[imageRegionKey] ?? REGION_IMAGES['western-europe'];
+  const imageRegionKey =
+    (regionMode === 'manual' && selectedCountry
+      ? regionIdForContinent(selectedCountry.continent)
+      : undefined) ?? selectedRegionId;
+  const regionImage =
+    REGION_IMAGES[imageRegionKey] ?? REGION_IMAGES[DEFAULT_REGION_ID];
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
         {/* Greeting header */}
-<View style={styles.headerRow}>
-  <Text style={styles.greeting}>
-    {greeting}, {profile.nickname.trim() || 'explorer'}
-  </Text>
+        <View style={styles.headerRow}>
+          <Text style={styles.greeting}>
+            {greeting}, {profile.nickname.trim() || 'explorer'}
+          </Text>
 
-  <Link href="/(tabs)/collections" asChild>
-    <View style={styles.dexChip}>
-      <Ionicons name="book" size={25} color={Colors.forestGreen} />
-      <Text style={styles.dexChipText}>{discoveredCount}</Text>
-    </View>
-  </Link>
-</View>
+          <Link href="/(tabs)/collections" asChild>
+            <View style={styles.dexChip}>
+              <Ionicons name="book" size={25} color={Colors.forestGreen} />
+              <Text style={styles.dexChipText}>{discoveredCount}</Text>
+            </View>
+          </Link>
+        </View>
 
-               {/* Featured region card */}
-<View style={[styles.regionCard, CardShadow]}>
-  <Image
-    source={{ uri: regionImage.uri }}
-    style={StyleSheet.absoluteFill}
-    contentFit="cover"
-    transition={400}
-  />
+        {/* Region card */}
+        <View style={[styles.regionCard, CardShadow]}>
+          <Image
+            source={{ uri: regionImage.uri }}
+            style={StyleSheet.absoluteFill}
+            contentFit="cover"
+            transition={400}
+          />
 
-  <View style={styles.regionCardOverlay} />
+          <View style={styles.regionCardOverlay} />
 
-  <View style={styles.regionCardHeader}>
-    <Text style={styles.overline}>YOUR NATURE REGION</Text>
-    <View style={styles.regionIcon}>
-      <Ionicons
-        name="compass-outline"
-        size={24}
-        color={Colors.goldenAmber}
-      />
-    </View>
-  </View>
+          <View style={styles.regionCardHeader}>
+            <Text style={styles.overline}>YOUR NATURE REGION</Text>
+            <View style={styles.regionIcon}>
+              <Ionicons name="compass-outline" size={24} color={Colors.goldenAmber} />
+            </View>
+          </View>
 
-  <View style={styles.regionInfo}>
-    <Text style={styles.regionName}>
-      {regionName}
-    </Text>
+          <View style={styles.regionInfo}>
+            <Text style={styles.regionName}>{regionName}</Text>
+            <Text style={styles.regionBlurb}>{regionDescription}</Text>
+          </View>
 
-    <Text style={styles.regionBlurb}>
-      {regionDescription}
-    </Text>
-  </View>
+          <View style={styles.regionProgress}>
+            <View style={styles.regionProgressHeader}>
+              <Text style={styles.regionProgressLabel}>Your discoveries here</Text>
+              <Text style={styles.regionProgressValue}>{discoveriesHere}</Text>
+            </View>
+          </View>
 
-  <View style={styles.regionProgress}>
-    <View style={styles.regionProgressHeader}>
-      <Text style={styles.regionProgressLabel}>
-        Regional collection
-      </Text>
+          <PrimaryButton label="Change Region" onPress={() => router.push('/location')} />
+        </View>
 
-      <Text style={styles.regionProgressValue}>
-        {regionProgress} / {regionSpecies.length}
-      </Text>
-    </View>
-
-    <ProgressBar
-      progress={
-        regionSpecies.length > 0
-          ? regionProgress / regionSpecies.length
-          : 0
-      }
-      color={Colors.goldenAmber}
-      height={7}
-    />
-  </View>
-
-  <PrimaryButton
-    label="Change Region"
-    onPress={() => router.push('/location')}
-  />
-</View>
-
-        {/* Discovery statistics */}
+        {/* Personal statistics */}
         <View style={styles.statsRow}>
           <View style={[styles.statCard, CardShadow]}>
             <Text style={styles.statValue}>{discoveredCount}</Text>
             <Text style={styles.statLabel}>Discoveries</Text>
           </View>
           <View style={[styles.statCard, CardShadow]}>
-            <Text style={styles.statValue}>{regionSpecies.length}</Text>
-            <Text style={styles.statLabel}>In your region</Text>
+            <Text style={styles.statValue}>
+              {categoriesFound} / {CATEGORIES.length}
+            </Text>
+            <Text style={styles.statLabel}>Categories</Text>
           </View>
           <View style={[styles.statCard, CardShadow]}>
-            <Text style={styles.statValue}>{repository.getGlobalSpeciesCount().toLocaleString()}</Text>
-            <Text style={styles.statLabel}>Worldwide</Text>
+            <Text style={styles.statValue}>{thisMonthCount}</Text>
+            <Text style={styles.statLabel}>This month</Text>
           </View>
         </View>
 
-        {/* Phase 2 — live biodiversity rows (GBIF / iNaturalist). Each row
-            hides itself while loading or offline so the dashboard never
-            shows spinners that block Phase-1 content. */}
+        {/* Recent discoveries */}
+        <View style={styles.section}>
+          <View style={styles.sectionHeader}>
+            <Text style={styles.sectionTitle}>Recent discoveries</Text>
+            {recentDiscoveries.length > 0 ? (
+              <Link href="/discoveries">
+                <Text style={styles.seeAll}>See all</Text>
+              </Link>
+            ) : null}
+          </View>
+          {recentDiscoveries.length === 0 ? (
+            <View style={[styles.emptyCard, CardShadow]}>
+              <Text style={styles.emptyTitle}>Your field journal is empty</Text>
+              <Text style={styles.emptyBody}>
+                Photograph a plant to identify it, or save a species from the encyclopedia, and it will appear here.
+              </Text>
+              <PrimaryButton label="Identify a plant" onPress={() => router.push('/(tabs)/identify')} />
+            </View>
+          ) : (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: Spacing.md }}>
+              {recentDiscoveries.map((record) => (
+                <MiniTile
+                  key={record.speciesId}
+                  title={record.commonName ?? record.scientificName}
+                  subtitle={record.scientificName}
+                  imageUrl={record.photoUri}
+                  onPress={() =>
+                    router.push({ pathname: '/discovery/[id]', params: { id: record.speciesId } })
+                  }
+                />
+              ))}
+            </ScrollView>
+          )}
+        </View>
+
+        {/* Live biodiversity rows (GBIF / iNaturalist). Each row hides itself
+            while loading or offline so the dashboard never shows blocking spinners. */}
         <LiveSpeciesRow
           title={liveRegion ? 'Observed in your region' : 'Explore your region'}
           subtitle={
@@ -214,7 +238,13 @@ const regionImage =
             <Text style={styles.sectionTitle}>Recently viewed</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: Spacing.md }}>
               {recents.slice(0, 6).map((r) => (
-                <EncyclopediaMini key={r.uid} recent={r} onPress={() => router.push({ pathname: '/species/live', params: { uid: r.uid } })} />
+                <MiniTile
+                  key={r.uid}
+                  title={r.commonName}
+                  subtitle={r.scientificName}
+                  imageUrl={r.imageUrl}
+                  onPress={() => router.push({ pathname: '/species/live', params: { uid: r.uid } })}
+                />
               ))}
             </ScrollView>
           </View>
@@ -232,84 +262,46 @@ const regionImage =
           buildQuery={() => fetchLiveRow({ category: 'plants' })}
         />
 
-        {/* Featured wildlife */}
-        <View style={styles.section}>
-          <View style={styles.sectionHeader}>
-            <Text style={styles.sectionTitle}>Featured wildlife</Text>
-            <Link href="/(tabs)/explore">
-              <Text style={styles.seeAll}>See all</Text>
-            </Link>
-          </View>
-          {featuredState.loading ? (
-            <LoadingState message="Fetching today's highlights…" />
-          ) : (
-            <View style={styles.featuredRow}>
-              {(featuredState.data ?? []).map((s) => (
-                <View key={s.id} style={styles.featuredItem}>
-                  <SpeciesCard
-                    species={s}
-                    discovered={hasDiscovery(s.id)}
-                    onPress={() => router.push(`/species/${s.id}`)}
-                  />
-                </View>
-              ))}
-            </View>
-          )}
-        </View>
-
         {/* Category shortcuts */}
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Browse by category</Text>
-          {categoriesState.loading ? (
-            <LoadingState />
-          ) : (
-            <View style={styles.categoryGrid}>
-              {(categoriesState.data ?? []).map((c) => (
-                <View key={c.id} style={styles.categoryCell}>
-                  <CategoryCard
-                    category={c}
-                    onPress={() => router.push(`/(tabs)/explore?category=${c.id}`)}
-                  />
-                </View>
-              ))}
-            </View>
-          )}
+          <View style={styles.categoryGrid}>
+            {CATEGORIES.map((c) => (
+              <View key={c.id} style={styles.categoryCell}>
+                <CategoryCard
+                  category={c}
+                  onPress={() => router.push(`/(tabs)/explore?category=${c.id}`)}
+                />
+              </View>
+            ))}
+          </View>
         </View>
 
-        {/* Active challenge preview */}
-        {challengeState.data ? (
+        {/* Next achievement, computed from the user's own discoveries */}
+        {nextAchievement ? (
           <View style={styles.section}>
-            <Text style={styles.sectionTitle}>Active challenge</Text>
+            <Text style={styles.sectionTitle}>Next achievement</Text>
             <View style={[styles.challengeCard, CardShadow]}>
               <View style={styles.challengeHeader}>
                 <View style={styles.challengeEmoji}>
-                  <Text style={{ fontSize: 28 }}>{challengeState.data.emoji}</Text>
+                  <Text style={{ fontSize: 28 }}>{nextAchievement.emoji}</Text>
                 </View>
                 <View style={styles.challengeTexts}>
-                  <Text style={styles.challengeTitle}>{challengeState.data.title}</Text>
-                  <Text style={styles.challengeDesc}>{challengeState.data.description}</Text>
+                  <Text style={styles.challengeTitle}>{nextAchievement.title}</Text>
+                  <Text style={styles.challengeDesc}>{nextAchievement.description}</Text>
                 </View>
               </View>
-              <ProgressBar progress={challengeState.data.progress / challengeState.data.goal} height={8} />
+              <ProgressBar
+                progress={nextAchievement.progress / nextAchievement.goal}
+                height={8}
+                accessibleLabel={`${nextAchievement.progress} of ${nextAchievement.goal} toward ${nextAchievement.title}`}
+              />
               <Text style={styles.challengeMeta}>
-                {challengeState.data.progress} of {challengeState.data.goal} done · Reward:{' '}
-                {challengeState.data.reward}
+                {nextAchievement.progress} of {nextAchievement.goal} done
               </Text>
             </View>
           </View>
         ) : null}
-
-        {/* Regional progress + CTA */}
-        <View style={[styles.progressCard, CardShadow]}>
-          <Text style={styles.sectionTitle}>Regional collection progress</Text>
-          <ProgressBar
-            progress={regionSpecies.length ? regionProgress / regionSpecies.length : 0}
-            color={Colors.leafGreen}
-          />
-          <Text style={styles.challengeMeta}>
-            {regionProgress} of {regionSpecies.length} species recorded in {region?.name ?? 'your region'}
-          </Text>
-        </View>
 
         <PrimaryButton
           label="Explore Nature 🌿"
@@ -318,7 +310,6 @@ const regionImage =
           style={styles.exploreCta}
           accessibilityLabel="Explore nature species"
         />
-
       </ScrollView>
     </SafeAreaView>
   );
@@ -433,8 +424,6 @@ regionCardOverlay: {
   sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   sectionTitle: { ...Typography.subtitle },
   seeAll: { color: Colors.leafGreen, fontWeight: '700' },
-  featuredRow: { flexDirection: 'row', gap: Spacing.sm },
-  featuredItem: { flex: 1 },
   categoryGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm },
   categoryCell: { flexGrow: 1, flexBasis: '29%', minWidth: 96 },
   challengeCard: { backgroundColor: Colors.white, borderRadius: Radius.lg, padding: Spacing.md, gap: Spacing.sm },
@@ -451,25 +440,42 @@ regionCardOverlay: {
   challengeTitle: { fontWeight: '800', fontSize: 16, color: Colors.textPrimary },
   challengeDesc: { fontSize: 13, color: Colors.textSecondary },
   challengeMeta: { fontSize: 12, color: Colors.textSecondary, fontWeight: '600' },
-  progressCard: { backgroundColor: Colors.white, borderRadius: Radius.lg, padding: Spacing.md, gap: Spacing.sm },
+  emptyCard: { backgroundColor: Colors.white, borderRadius: Radius.lg, padding: Spacing.md, gap: Spacing.sm, alignItems: 'center' },
+  emptyTitle: { ...Typography.subtitle, textAlign: 'center' },
+  emptyBody: { fontSize: 13, lineHeight: 19, color: Colors.textSecondary, textAlign: 'center' },
   exploreCta: { marginTop: Spacing.xs },
   previewNote: { textAlign: 'center', fontSize: 11, color: Colors.textSecondary, marginTop: Spacing.sm },
 });
 
 
-/** Small recently-viewed tile (local data only — works offline). */
-function EncyclopediaMini({ recent, onPress }: { recent: RecentSpecies; onPress: () => void }) {
+/** Small photo tile used for recent discoveries and recently viewed species. */
+function MiniTile({
+  title,
+  subtitle,
+  imageUrl,
+  onPress,
+}: {
+  title: string;
+  subtitle: string;
+  imageUrl?: string;
+  onPress: () => void;
+}) {
   return (
-    <Pressable onPress={onPress} style={({ pressed }) => [miniStyles.tile, pressed && { opacity: 0.8 }]}>
-      {recent.imageUrl ? (
-        <Image source={{ uri: recent.imageUrl }} style={miniStyles.img} contentFit="cover" recyclingKey={recent.uid} />
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${title}, ${subtitle}`}
+      onPress={onPress}
+      style={({ pressed }) => [miniStyles.tile, pressed && { opacity: 0.8 }]}
+    >
+      {imageUrl ? (
+        <Image source={{ uri: imageUrl }} style={miniStyles.img} contentFit="cover" recyclingKey={imageUrl} />
       ) : (
         <View style={miniStyles.imgFallback}>
           <Text style={{ fontSize: 26 }}>🌿</Text>
         </View>
       )}
-      <Text style={miniStyles.name} numberOfLines={1}>{recent.commonName}</Text>
-      <Text style={miniStyles.sci} numberOfLines={1}>{recent.scientificName}</Text>
+      <Text style={miniStyles.name} numberOfLines={1}>{title}</Text>
+      <Text style={miniStyles.sci} numberOfLines={1}>{subtitle}</Text>
     </Pressable>
   );
 }

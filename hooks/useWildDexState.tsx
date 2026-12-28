@@ -1,7 +1,9 @@
-
 /**
  * Global client state for WildDex.
- * Region settings and discoveries are persisted locally.
+ *
+ * Region settings, the profile and discovery records are persisted locally.
+ * Discovery records are the single source of truth: one record per species,
+ * keyed by the canonical species key (see utils/speciesKey.ts).
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Directory, File, Paths } from 'expo-file-system';
@@ -16,51 +18,43 @@ import {
   useState,
 } from 'react';
 
+import { DEFAULT_REGION_ID } from '@/data/catalog';
+import { migrateDiscoveries, SCHEMA_VERSION } from '@/data/migration';
+import type { DiscoveryRecord, GpsPoint } from '@/data/types';
+import { getSpeciesByUid } from '@/src/api/encyclopedia';
+import { isSpeciesKey, speciesKeyFromName } from '@/utils/speciesKey';
+
+export type { DiscoveryRecord, GpsPoint } from '@/data/types';
+
 /** Every AsyncStorage key owned by the app starts with this prefix. */
 const STORAGE_PREFIX = 'wilddex.';
-const DISCOVERY_CATEGORIES_KEY = 'wilddex.discoveryCategories';
-const REGION_KEY = 'wilddex.selectedRegionId';
-const DISCOVERIES_KEY = 'wilddex.discoveries';
+const SCHEMA_VERSION_KEY = 'wilddex.schemaVersion';
 const DISCOVERY_RECORDS_KEY = 'wilddex.discoveryRecords';
-const PROFILE_KEY = 'wilddex.profile';
-const PROFILE_PHOTO_FOLDER = 'profile';
-const ONBOARDED_KEY = 'wilddex.onboarded';
+/** Unresolved pre-schema-2 encyclopedia ids that still need a name lookup. */
+const PENDING_LEGACY_KEY = 'wilddex.pendingLegacyIds';
+/** Pre-schema-2 keys: read once by the migration, then removed. */
+const LEGACY_DISCOVERIES_KEY = 'wilddex.discoveries';
+const LEGACY_CATEGORIES_KEY = 'wilddex.discoveryCategories';
 
+const REGION_KEY = 'wilddex.selectedRegionId';
+const PROFILE_KEY = 'wilddex.profile';
+const ONBOARDED_KEY = 'wilddex.onboarded';
 const COUNTRY_KEY = 'wilddex.countryCode';
 const GPS_KEY = 'wilddex.gpsPoint';
 const RADIUS_KEY = 'wilddex.radiusKm';
 
-const DEFAULT_REGION_ID = 'western-europe';
-export const DEFAULT_RADIUS_KM = 50;
-
+const PROFILE_PHOTO_FOLDER = 'profile';
 const DISCOVERY_PHOTO_FOLDER = 'discoveries';
 
-export interface GpsPoint {
-  lat: number;
-  lon: number;
-}
-
-export interface DiscoveryRecord {
-  categoryId?: string;
-  countryCode?: string;
-  regionId?: string;
-  id: string;
-  speciesId: string;
-  scientificName: string;
-  commonName: string | null;
-  photoUri?: string;
-  date: string;
-  location?: GpsPoint;
-  source: 'plantnet' | 'encyclopedia';
-}
+export const DEFAULT_RADIUS_KM = 50;
 
 export interface PersonalProfile {
   nickname: string;
   avatarUri?: string;
 }
 
+/** The species key is derived from `scientificName`; callers never supply it. */
 export interface SaveDiscoveryRecordInput {
-  speciesId: string;
   scientificName: string;
   commonName?: string | null;
   photoUri?: string;
@@ -70,28 +64,23 @@ export interface SaveDiscoveryRecordInput {
   categoryId?: string;
   countryCode?: string;
   regionId?: string;
+  /** Encyclopedia uid ("inat:123" / "gbif:456") when the save came from one. */
+  sourceUid?: string;
 }
 
 interface WildDexState {
-  discoveryCategories: Record<string, string>;
-saveDiscoveryCategory: (
-  speciesId: string,
-  categoryId: string,
-) => Promise<void>;
   profile: PersonalProfile;
   updateProfile: (updates: Partial<PersonalProfile>) => Promise<void>;
   saveProfileAvatar: (sourceUri: string) => Promise<void>;
   hydrated: boolean;
   onboarded: boolean;
   selectedRegionId: string;
-  discoveries: string[];
+  /** One record per species, in the order they were first saved. */
   discoveryRecords: DiscoveryRecord[];
   setRegion: (regionId: string) => Promise<void>;
-  saveDiscovery: (speciesId: string) => Promise<boolean>;
-  saveDiscoveryRecord: (
-    input: SaveDiscoveryRecordInput,
-  ) => Promise<DiscoveryRecord>;
-  hasDiscovery: (speciesId: string) => boolean;
+  saveDiscoveryRecord: (input: SaveDiscoveryRecordInput) => Promise<DiscoveryRecord>;
+  /** True when this species is already in the collection (matched by name). */
+  isDiscovered: (scientificName: string) => boolean;
   completeOnboarding: () => Promise<void>;
   /** Wipes every WildDex key and app-managed photo, and resets in-memory state. */
   resetLocalData: () => Promise<void>;
@@ -109,9 +98,7 @@ saveDiscoveryCategory: (
 const WildDexContext = createContext<WildDexState | null>(null);
 
 function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every(
-    (item) => typeof item === 'string',
-  );
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {
@@ -119,24 +106,29 @@ function isStringRecord(value: unknown): value is Record<string, string> {
     value !== null &&
     typeof value === 'object' &&
     !Array.isArray(value) &&
-    Object.values(value).every(
-      (item) => typeof item === 'string',
-    )
+    Object.values(value).every((item) => typeof item === 'string')
   );
 }
 
-function isDiscoveryRecordArray(value: unknown): value is DiscoveryRecord[] {
+/** One malformed record must not take the whole collection down with it. */
+function isDiscoveryRecord(item: unknown): item is DiscoveryRecord {
   return (
-    Array.isArray(value) &&
-    value.every(
-      (item) =>
-        item &&
-        typeof item === 'object' &&
-        typeof item.speciesId === 'string' &&
-        typeof item.scientificName === 'string' &&
-        typeof item.date === 'string',
-    )
+    !!item &&
+    typeof item === 'object' &&
+    typeof (item as DiscoveryRecord).speciesId === 'string' &&
+    typeof (item as DiscoveryRecord).scientificName === 'string' &&
+    typeof (item as DiscoveryRecord).date === 'string'
   );
+}
+
+/** Parse JSON from storage, returning undefined for missing or corrupt data. */
+function parseJson(raw: string | null): unknown {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
 }
 
 function isManagedPhoto(uri?: string): boolean {
@@ -145,10 +137,17 @@ function isManagedPhoto(uri?: string): boolean {
   return uri.startsWith(directory.uri);
 }
 
-async function copyDiscoveryPhoto(
-  sourceUri: string,
-  speciesId: string,
-): Promise<string> {
+function deleteManagedPhoto(uri?: string): void {
+  if (!uri || !isManagedPhoto(uri)) return;
+  try {
+    const file = new File(uri);
+    if (file.exists) file.delete();
+  } catch {
+    // An unused photo is preferable to failing the operation that triggered this.
+  }
+}
+
+async function copyDiscoveryPhoto(sourceUri: string, speciesId: string): Promise<string> {
   const source = new File(sourceUri);
 
   if (!source.exists) {
@@ -164,310 +163,312 @@ async function copyDiscoveryPhoto(
     : '.jpg';
 
   const safeSpeciesId = speciesId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const filename = `${safeSpeciesId}-${Date.now()}${extension}`;
-  const destination = new File(directory, filename);
+  const destination = new File(directory, `${safeSpeciesId}-${Date.now()}${extension}`);
 
   await source.copy(destination);
   return destination.uri;
 }
 
 export function WildDexProvider({ children }: { children: ReactNode }) {
-  const [discoveryCategories, setDiscoveryCategories] =
-  useState<Record<string, string>>({});
-
-const categoriesRef = useRef<Record<string, string>>({});
   const [hydrated, setHydrated] = useState(false);
   const [onboarded, setOnboarded] = useState(true);
   const [selectedRegionId, setSelectedRegionId] = useState(DEFAULT_REGION_ID);
-  const [discoveries, setDiscoveries] = useState<string[]>([]);
   const [discoveryRecords, setDiscoveryRecords] = useState<DiscoveryRecord[]>([]);
   const [selectedCountryCode, setSelectedCountryCode] = useState<string | undefined>();
   const [gpsPoint, setGpsPointState] = useState<GpsPoint | undefined>();
   const [radiusKm, setRadiusKmState] = useState<number>(DEFAULT_RADIUS_KM);
-  const [profile, setProfile] = useState<PersonalProfile>({
-  nickname: 'Nature Explorer',
-});
-  const discoveriesRef = useRef<string[]>([]);
+  const [profile, setProfile] = useState<PersonalProfile>({ nickname: 'Nature Explorer' });
+
   const recordsRef = useRef<DiscoveryRecord[]>([]);
+  const pendingLegacyRef = useRef<string[]>([]);
+  /** Serialises saves and resets so they can never interleave. */
+  const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  /**
+   * Set when stored data could not be read. Saving is then refused, because a
+   * save writes the whole record list and would overwrite what is on disk.
+   */
+  const hydrateFailedRef = useRef(false);
+  /** Bumped by a reset so the background resolver can tell its work is stale. */
+  const resetGenerationRef = useRef(0);
 
   useEffect(() => {
     (async () => {
       try {
         const [
-  region,
-  disc,
-  records,
-  categories,
-  ob,
-  country,
-  gps,
-  radius,
-  savedProfile,
-] = await Promise.all([
-    AsyncStorage.getItem(DISCOVERY_CATEGORIES_KEY),
-    AsyncStorage.getItem(REGION_KEY),
-    AsyncStorage.getItem(DISCOVERIES_KEY),
-    AsyncStorage.getItem(DISCOVERY_RECORDS_KEY),
-    AsyncStorage.getItem(ONBOARDED_KEY),
-    AsyncStorage.getItem(COUNTRY_KEY),
-    AsyncStorage.getItem(GPS_KEY),
-    AsyncStorage.getItem(RADIUS_KEY),
-    AsyncStorage.getItem(PROFILE_KEY),
-  ]);
+          region,
+          rawRecords,
+          rawVersion,
+          rawPending,
+          rawLegacyIds,
+          rawLegacyCategories,
+          ob,
+          country,
+          gps,
+          radius,
+          savedProfile,
+        ] = await Promise.all([
+          AsyncStorage.getItem(REGION_KEY),
+          AsyncStorage.getItem(DISCOVERY_RECORDS_KEY),
+          AsyncStorage.getItem(SCHEMA_VERSION_KEY),
+          AsyncStorage.getItem(PENDING_LEGACY_KEY),
+          AsyncStorage.getItem(LEGACY_DISCOVERIES_KEY),
+          AsyncStorage.getItem(LEGACY_CATEGORIES_KEY),
+          AsyncStorage.getItem(ONBOARDED_KEY),
+          AsyncStorage.getItem(COUNTRY_KEY),
+          AsyncStorage.getItem(GPS_KEY),
+          AsyncStorage.getItem(RADIUS_KEY),
+          AsyncStorage.getItem(PROFILE_KEY),
+        ]);
 
         if (region) setSelectedRegionId(region);
 
-        if (disc) {
-          const parsed: unknown = JSON.parse(disc);
-          if (isStringArray(parsed)) {
-            discoveriesRef.current = parsed;
-            setDiscoveries(parsed);
+        const parsedRecords = parseJson(rawRecords);
+        // Records exist but cannot be parsed as a list: leave storage untouched.
+        const recordsUnreadable = rawRecords !== null && !Array.isArray(parsedRecords);
+        const storedRecords = Array.isArray(parsedRecords)
+          ? parsedRecords.filter(isDiscoveryRecord)
+          : [];
+
+        let records = storedRecords;
+        let pending: string[] = [];
+
+        if (recordsUnreadable) {
+          hydrateFailedRef.current = true;
+          records = [];
+        } else if (Number(rawVersion) >= SCHEMA_VERSION) {
+          const parsedPending = parseJson(rawPending);
+          pending = isStringArray(parsedPending) ? parsedPending : [];
+        } else {
+          // First launch on schema 2: move old data onto canonical species keys.
+          const parsedIds = parseJson(rawLegacyIds);
+          const parsedCategories = parseJson(rawLegacyCategories);
+          const result = migrateDiscoveries({
+            records: storedRecords,
+            legacyIds: isStringArray(parsedIds) ? parsedIds : [],
+            categories: isStringRecord(parsedCategories) ? parsedCategories : {},
+            nowIso: new Date().toISOString(),
+          });
+          records = result.records;
+          pending = result.unresolvedIds;
+
+          try {
+            await AsyncStorage.multiSet([
+              [DISCOVERY_RECORDS_KEY, JSON.stringify(records)],
+              [PENDING_LEGACY_KEY, JSON.stringify(pending)],
+            ]);
+            await AsyncStorage.multiRemove([LEGACY_DISCOVERIES_KEY, LEGACY_CATEGORIES_KEY]);
+            // Only after the new data is safely stored.
+            result.discardedPhotoUris.forEach(deleteManagedPhoto);
+            // Last, so an interrupted migration simply runs again (it is idempotent).
+            await AsyncStorage.setItem(SCHEMA_VERSION_KEY, String(SCHEMA_VERSION));
+          } catch {
+            // Not fully persisted: the migration runs again next launch.
           }
         }
 
-        if (records) {
-          const parsed: unknown = JSON.parse(records);
-          if (isDiscoveryRecordArray(parsed)) {
-            recordsRef.current = parsed;
-            setDiscoveryRecords(parsed);
-          }
-        }
-        if (categories) {
-          const parsed: unknown = JSON.parse(categories);
+        recordsRef.current = records;
+        pendingLegacyRef.current = pending;
+        setDiscoveryRecords(records);
 
-           if (isStringRecord(parsed)) {
-           categoriesRef.current = parsed;
-           setDiscoveryCategories(parsed);
-      }
-       }
         setOnboarded(ob === 'true');
-
         if (country) setSelectedCountryCode(country);
-        if (gps) setGpsPointState(JSON.parse(gps) as GpsPoint);
+        if (gps) {
+          const parsedGps = parseJson(gps) as GpsPoint | undefined;
+          if (parsedGps) setGpsPointState(parsedGps);
+        }
         if (radius) setRadiusKmState(Number(radius) || DEFAULT_RADIUS_KM);
-                if (savedProfile) {
-          const parsed: unknown = JSON.parse(savedProfile);
 
-          if (
-            parsed &&
-            typeof parsed === 'object' &&
-            'nickname' in parsed &&
-            typeof parsed.nickname === 'string'
-          ) {
-            setProfile(parsed as PersonalProfile);
-          }
+        const parsedProfile = parseJson(savedProfile);
+        if (
+          parsedProfile &&
+          typeof parsedProfile === 'object' &&
+          'nickname' in parsedProfile &&
+          typeof parsedProfile.nickname === 'string'
+        ) {
+          setProfile(parsedProfile as PersonalProfile);
         }
       } catch {
-        // Corrupt storage: fall back to defaults rather than crash.
+        // Storage could not be read: show defaults rather than crash, but never
+        // write them back over whatever is on disk.
+        hydrateFailedRef.current = true;
       } finally {
         setHydrated(true);
       }
     })();
   }, []);
-const updateProfile = useCallback(
-  async (updates: Partial<PersonalProfile>) => {
-    const nextProfile = { ...profile, ...updates };
 
-    await AsyncStorage.setItem(
-      PROFILE_KEY,
-      JSON.stringify(nextProfile),
-    );
+  const updateProfile = useCallback(
+    async (updates: Partial<PersonalProfile>) => {
+      const nextProfile = { ...profile, ...updates };
+      await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(nextProfile));
+      setProfile(nextProfile);
+    },
+    [profile],
+  );
 
-    setProfile(nextProfile);
-  },
-  [profile],
-);
+  const saveProfileAvatar = useCallback(
+    async (sourceUri: string) => {
+      const source = new File(sourceUri);
 
-const saveProfileAvatar = useCallback(
-  async (sourceUri: string) => {
-    const source = new File(sourceUri);
+      if (!source.exists) {
+        throw new Error('The selected photo is no longer available.');
+      }
 
-    if (!source.exists) {
-      throw new Error('The selected photo is no longer available.');
-    }
+      const directory = new Directory(Paths.document, PROFILE_PHOTO_FOLDER);
+      directory.create({ intermediates: true, idempotent: true });
 
-    const directory = new Directory(
-      Paths.document,
-      PROFILE_PHOTO_FOLDER,
-    );
+      const extension = ['.jpg', '.jpeg', '.png', '.webp'].includes(source.extension.toLowerCase())
+        ? source.extension.toLowerCase()
+        : '.jpg';
 
-    directory.create({ intermediates: true, idempotent: true });
+      const destination = new File(directory, `avatar-${Date.now()}${extension}`);
+      await source.copy(destination);
 
-    const extension = ['.jpg', '.jpeg', '.png', '.webp'].includes(
-      source.extension.toLowerCase(),
-    )
-      ? source.extension.toLowerCase()
-      : '.jpg';
+      try {
+        await updateProfile({ avatarUri: destination.uri });
 
-    const destination = new File(
-      directory,
-      `avatar-${Date.now()}${extension}`,
-    );
-
-    await source.copy(destination);
-
-    try {
-      await updateProfile({ avatarUri: destination.uri });
-
-      if (profile.avatarUri?.startsWith(directory.uri)) {
-        const oldAvatar = new File(profile.avatarUri);
-
-        if (oldAvatar.exists) {
-          oldAvatar.delete();
+        if (profile.avatarUri?.startsWith(directory.uri)) {
+          const oldAvatar = new File(profile.avatarUri);
+          if (oldAvatar.exists) oldAvatar.delete();
         }
+      } catch (error) {
+        if (destination.exists) destination.delete();
+        throw error;
       }
-    } catch (error) {
-      if (destination.exists) {
-        destination.delete();
-      }
+    },
+    [profile.avatarUri, updateProfile],
+  );
 
-      throw error;
-    }
-  },
-  [profile.avatarUri, updateProfile],
-);
   const setRegion = useCallback(async (regionId: string) => {
     setSelectedRegionId(regionId);
     await AsyncStorage.setItem(REGION_KEY, regionId);
   }, []);
 
-  // Retained for existing encyclopedia discovery saves.
-  const saveDiscovery = useCallback(async (speciesId: string): Promise<boolean> => {
-    const current = discoveriesRef.current;
-
-    if (current.includes(speciesId)) return false;
-
-    const next = [...current, speciesId];
-
-    await AsyncStorage.setItem(DISCOVERIES_KEY, JSON.stringify(next));
-
-    discoveriesRef.current = next;
-    setDiscoveries(next);
-    return true;
-  }, []);
-const saveDiscoveryCategory = useCallback(
-  async (speciesId: string, categoryId: string) => {
-    const next = {
-      ...categoriesRef.current,
-      [speciesId]: categoryId,
-    };
-
-    await AsyncStorage.setItem(
-      DISCOVERY_CATEGORIES_KEY,
-      JSON.stringify(next),
-    );
-
-    categoriesRef.current = next;
-    setDiscoveryCategories(next);
-  },
-  [],
-);
-  // Saves a detailed record, updating the existing record for the same species.
-  const saveDiscoveryRecord = useCallback(
+  const persistSave = useCallback(
     async (input: SaveDiscoveryRecordInput): Promise<DiscoveryRecord> => {
+      if (hydrateFailedRef.current) {
+        throw new Error(
+          'Your saved discoveries could not be read, so saving is paused to protect them. Restart the app, or reset local data in Settings.',
+        );
+      }
+      const speciesId = speciesKeyFromName(input.scientificName);
+      if (!isSpeciesKey(speciesId)) {
+        throw new Error('A scientific name is required to save a discovery.');
+      }
+
       const previousRecords = recordsRef.current;
-      const previous = previousRecords.find(
-        (record) => record.speciesId === input.speciesId,
-      );
+      const previous = previousRecords.find((record) => record.speciesId === speciesId);
 
       let newPhotoUri: string | undefined;
 
       try {
         if (input.photoUri) {
-          newPhotoUri = await copyDiscoveryPhoto(
-            input.photoUri,
-            input.speciesId,
-          );
+          newPhotoUri = await copyDiscoveryPhoto(input.photoUri, speciesId);
         }
 
         const record: DiscoveryRecord = {
-  id: input.speciesId,
-  speciesId: input.speciesId,
-  scientificName: input.scientificName,
-  commonName: input.commonName ?? previous?.commonName ?? null,
-  photoUri: newPhotoUri ?? previous?.photoUri,
-  date: input.date ?? new Date().toISOString(),
-  location: input.location ?? previous?.location,
-  source: input.source,
-  categoryId: input.categoryId ?? previous?.categoryId,
-  countryCode: input.countryCode ?? previous?.countryCode,
-  regionId: input.regionId ?? previous?.regionId,
-};
+          id: speciesId,
+          speciesId,
+          scientificName: input.scientificName,
+          commonName: input.commonName ?? previous?.commonName ?? null,
+          photoUri: newPhotoUri ?? previous?.photoUri,
+          date: input.date ?? new Date().toISOString(),
+          location: input.location ?? previous?.location,
+          // A plain encyclopedia save never downgrades an identified discovery.
+          source:
+            previous && input.source === 'encyclopedia' ? previous.source : input.source,
+          categoryId: input.categoryId ?? previous?.categoryId,
+          countryCode: input.countryCode ?? previous?.countryCode,
+          regionId: input.regionId ?? previous?.regionId,
+          sourceUid: input.sourceUid ?? previous?.sourceUid,
+        };
 
         const nextRecords = previous
-          ? previousRecords.map((item) =>
-              item.speciesId === input.speciesId ? record : item,
-            )
+          ? previousRecords.map((item) => (item.speciesId === speciesId ? record : item))
           : [...previousRecords, record];
 
-        const currentDiscoveries = discoveriesRef.current;
-        const nextDiscoveries = currentDiscoveries.includes(input.speciesId)
-          ? currentDiscoveries
-          : [...currentDiscoveries, input.speciesId];
-
-        const nextCategories = input.categoryId
-  ? {
-      ...categoriesRef.current,
-      [input.speciesId]: input.categoryId,
-    }
-  : categoriesRef.current;
-
-await AsyncStorage.multiSet([
-  [DISCOVERY_RECORDS_KEY, JSON.stringify(nextRecords)],
-  [DISCOVERIES_KEY, JSON.stringify(nextDiscoveries)],
-  [DISCOVERY_CATEGORIES_KEY, JSON.stringify(nextCategories)],
-]);
+        await AsyncStorage.setItem(DISCOVERY_RECORDS_KEY, JSON.stringify(nextRecords));
 
         recordsRef.current = nextRecords;
-discoveriesRef.current = nextDiscoveries;
-categoriesRef.current = nextCategories;
+        setDiscoveryRecords(nextRecords);
 
-setDiscoveryRecords(nextRecords);
-setDiscoveries(nextDiscoveries);
-setDiscoveryCategories(nextCategories);
-
-        // Remove the previous app-managed photo only after the new record
-        // has been saved successfully.
-        if (
-          newPhotoUri &&
-          previous?.photoUri &&
-          previous.photoUri !== newPhotoUri &&
-          isManagedPhoto(previous.photoUri)
-        ) {
-          try {
-            const oldPhoto = new File(previous.photoUri);
-            if (oldPhoto.exists) oldPhoto.delete();
-          } catch {
-            // An unused old photo is preferable to failing a successful save.
-          }
+        // Remove the previous app-managed photo only after the new record is saved.
+        if (newPhotoUri && previous?.photoUri && previous.photoUri !== newPhotoUri) {
+          deleteManagedPhoto(previous.photoUri);
         }
 
         return record;
       } catch (error) {
         // Clean up a newly copied photo if saving its record failed.
-        if (newPhotoUri) {
-          try {
-            const copiedPhoto = new File(newPhotoUri);
-            if (copiedPhoto.exists) copiedPhoto.delete();
-          } catch {
-            // Ignore cleanup errors; preserve the original save error.
-          }
-        }
-
+        deleteManagedPhoto(newPhotoUri);
         throw error;
       }
     },
     [],
   );
 
-  const discoverySet = useMemo(
-    () => new Set(discoveries),
-    [discoveries],
+  const saveDiscoveryRecord = useCallback(
+    (input: SaveDiscoveryRecordInput): Promise<DiscoveryRecord> => {
+      const run = saveQueueRef.current.then(() => persistSave(input));
+      saveQueueRef.current = run.catch(() => undefined);
+      return run;
+    },
+    [persistSave],
   );
 
-  const hasDiscovery = useCallback(
-    (speciesId: string) => discoverySet.has(speciesId),
-    [discoverySet],
+  // Name any encyclopedia saves from older versions that had no record. Runs
+  // once per launch, in the background; failures stay queued for next time.
+  useEffect(() => {
+    if (!hydrated || pendingLegacyRef.current.length === 0) return;
+    let cancelled = false;
+    const generation = resetGenerationRef.current;
+    const stale = () => cancelled || generation !== resetGenerationRef.current;
+
+    (async () => {
+      for (const uid of [...pendingLegacyRef.current]) {
+        if (stale()) return;
+        try {
+          const species = await getSpeciesByUid(uid);
+          if (stale() || !pendingLegacyRef.current.includes(uid)) return;
+
+          if (species) {
+            const key = speciesKeyFromName(species.scientificName);
+            if (!recordsRef.current.some((record) => record.speciesId === key)) {
+              await saveDiscoveryRecord({
+                scientificName: species.scientificName,
+                commonName: species.commonName,
+                categoryId: species.categoryId,
+                source: 'encyclopedia',
+                sourceUid: uid,
+              });
+            }
+          }
+          // `null` means the provider no longer has this taxon, so it can never
+          // be recovered; either way it leaves the queue. Network errors throw
+          // and are kept for the next launch.
+
+          if (stale()) return; // a reset happened while the save was in flight
+          pendingLegacyRef.current = pendingLegacyRef.current.filter((id) => id !== uid);
+          await AsyncStorage.setItem(PENDING_LEGACY_KEY, JSON.stringify(pendingLegacyRef.current));
+        } catch {
+          // Offline or unavailable: try again on the next launch.
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrated, saveDiscoveryRecord]);
+
+  const discoveredKeys = useMemo(
+    () => new Set(discoveryRecords.map((record) => record.speciesId)),
+    [discoveryRecords],
+  );
+
+  const isDiscovered = useCallback(
+    (scientificName: string) => discoveredKeys.has(speciesKeyFromName(scientificName)),
+    [discoveredKeys],
   );
 
   const completeOnboarding = useCallback(async () => {
@@ -475,11 +476,11 @@ setDiscoveryCategories(nextCategories);
     await AsyncStorage.setItem(ONBOARDED_KEY, 'true');
   }, []);
 
-  const resetLocalData = useCallback(async () => {
+  const performReset = useCallback(async () => {
+    resetGenerationRef.current += 1;
+
     // 1. Every persisted WildDex key (includes recently viewed species).
-    const keys = (await AsyncStorage.getAllKeys()).filter((key) =>
-      key.startsWith(STORAGE_PREFIX),
-    );
+    const keys = (await AsyncStorage.getAllKeys()).filter((key) => key.startsWith(STORAGE_PREFIX));
     if (keys.length > 0) await AsyncStorage.multiRemove(keys);
 
     // 2. App-managed photos. A leftover file is harmless, so failures here
@@ -494,12 +495,10 @@ setDiscoveryCategories(nextCategories);
     }
 
     // 3. In-memory state, so the UI matches storage without an app restart.
-    discoveriesRef.current = [];
     recordsRef.current = [];
-    categoriesRef.current = {};
-    setDiscoveries([]);
+    pendingLegacyRef.current = [];
+    hydrateFailedRef.current = false; // storage is now empty and safe to write
     setDiscoveryRecords([]);
-    setDiscoveryCategories({});
     setProfile({ nickname: 'Nature Explorer' });
     setSelectedRegionId(DEFAULT_REGION_ID);
     setSelectedCountryCode(undefined);
@@ -507,6 +506,14 @@ setDiscoveryCategories(nextCategories);
     setRadiusKmState(DEFAULT_RADIUS_KM);
     setOnboarded(false);
   }, []);
+
+  // Queued behind any save already in flight, so a reset can never be undone
+  // by a save that finishes afterwards.
+  const resetLocalData = useCallback((): Promise<void> => {
+    const run = saveQueueRef.current.then(() => performReset());
+    saveQueueRef.current = run.catch(() => undefined);
+    return run;
+  }, [performReset]);
 
   const setSelectedCountry = useCallback(async (code: string) => {
     setSelectedCountryCode(code);
@@ -533,66 +540,54 @@ setDiscoveryCategories(nextCategories);
 
   const regionMode: 'gps' | 'manual' = gpsPoint ? 'gps' : 'manual';
 
- const value = useMemo<WildDexState>(
-  () => ({
-    profile,
-    updateProfile,
-    saveProfileAvatar,
-    hydrated,
-    onboarded,
-    selectedRegionId,
-    discoveries,
-    discoveryRecords,
-    discoveryCategories,
-    saveDiscoveryCategory,
-    setRegion,
-    saveDiscovery,
-    saveDiscoveryRecord,
-    hasDiscovery,
-    completeOnboarding,
-    resetLocalData,
-    regionMode,
-    selectedCountryCode,
-    gpsPoint,
-    radiusKm,
-    setSelectedCountry,
-    setGpsPoint,
-    clearGpsPoint,
-    setRadiusKm,
-  }),
-  [
-    profile,
-    updateProfile,
-    saveProfileAvatar,
-    hydrated,
-    onboarded,
-    selectedRegionId,
-    discoveries,
-    discoveryRecords,
-    discoveryCategories,
-    saveDiscoveryCategory,
-    setRegion,
-    saveDiscovery,
-    saveDiscoveryRecord,
-    hasDiscovery,
-    completeOnboarding,
-    resetLocalData,
-    regionMode,
-    selectedCountryCode,
-    gpsPoint,
-    radiusKm,
-    setSelectedCountry,
-    setGpsPoint,
-    clearGpsPoint,
-    setRadiusKm,
-  ],
-);
+  const value = useMemo<WildDexState>(
+    () => ({
+      profile,
+      updateProfile,
+      saveProfileAvatar,
+      hydrated,
+      onboarded,
+      selectedRegionId,
+      discoveryRecords,
+      setRegion,
+      saveDiscoveryRecord,
+      isDiscovered,
+      completeOnboarding,
+      resetLocalData,
+      regionMode,
+      selectedCountryCode,
+      gpsPoint,
+      radiusKm,
+      setSelectedCountry,
+      setGpsPoint,
+      clearGpsPoint,
+      setRadiusKm,
+    }),
+    [
+      profile,
+      updateProfile,
+      saveProfileAvatar,
+      hydrated,
+      onboarded,
+      selectedRegionId,
+      discoveryRecords,
+      setRegion,
+      saveDiscoveryRecord,
+      isDiscovered,
+      completeOnboarding,
+      resetLocalData,
+      regionMode,
+      selectedCountryCode,
+      gpsPoint,
+      radiusKm,
+      setSelectedCountry,
+      setGpsPoint,
+      clearGpsPoint,
+      setRadiusKm,
+    ],
+  );
 
-return (
-  <WildDexContext.Provider value={value}>
-    {children}
-  </WildDexContext.Provider>
-);
+  return <WildDexContext.Provider value={value}>{children}</WildDexContext.Provider>;
 }
 
 export function useWildDex(): WildDexState {

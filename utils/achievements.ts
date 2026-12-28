@@ -1,14 +1,11 @@
-import type { Achievement, SpeciesCategoryId } from '../data/types';
+import type { Achievement, DiscoveryRecord, SpeciesCategoryId } from '../data/types';
 
 export interface AchievementProgress extends Achievement {
   progress: number;
   goal: number;
 }
 
-interface DiscoveryRecordInput {
-  speciesId: string;
-  categoryId?: string;
-}
+type RecordLike = Pick<DiscoveryRecord, 'speciesId' | 'categoryId'>;
 
 const ACHIEVEMENT_RULES: Record<
   string,
@@ -20,41 +17,25 @@ const ACHIEVEMENT_RULES: Record<
   'mycelium-hunter': { goal: 3, category: 'fungi' },
 };
 
+/** Count of distinct species per category id. */
+export function countByCategory(records: RecordLike[]): Map<string, number> {
+  const seen = new Set<string>();
+  const counts = new Map<string, number>();
+  for (const record of records) {
+    if (seen.has(record.speciesId)) continue;
+    seen.add(record.speciesId);
+    if (!record.categoryId) continue;
+    counts.set(record.categoryId, (counts.get(record.categoryId) ?? 0) + 1);
+  }
+  return counts;
+}
+
 export function calculateAchievementProgress(
   achievements: Achievement[],
-  discoveries: string[],
-  records: DiscoveryRecordInput[],
-  categoryMap: Record<string, string>,
+  records: RecordLike[],
 ): AchievementProgress[] {
-  const speciesIds = new Set([
-    ...discoveries,
-    ...records.map((record) => record.speciesId),
-  ]);
-
-  const categories = new Map<string, string>();
-
-  for (const speciesId of speciesIds) {
-    if (categoryMap[speciesId]) {
-      categories.set(speciesId, categoryMap[speciesId]);
-    }
-  }
-
-  for (const record of records) {
-    if (record.categoryId) {
-      categories.set(record.speciesId, record.categoryId);
-    }
-  }
-
-  const totalSpecies = speciesIds.size;
-
-  const categoryCounts = new Map<string, number>();
-
-  for (const categoryId of categories.values()) {
-    categoryCounts.set(
-      categoryId,
-      (categoryCounts.get(categoryId) ?? 0) + 1,
-    );
-  }
+  const totalSpecies = new Set(records.map((record) => record.speciesId)).size;
+  const categoryCounts = countByCategory(records);
 
   return achievements.map((achievement) => {
     const rule = ACHIEVEMENT_RULES[achievement.id];

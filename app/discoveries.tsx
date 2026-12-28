@@ -29,7 +29,7 @@ const CATEGORIES = [
 
 export default function DiscoveriesScreen() {
   const router = useRouter();
-  const { discoveryRecords, discoveryCategories } = useWildDex();
+  const { discoveryRecords } = useWildDex();
 
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
@@ -39,11 +39,8 @@ export default function DiscoveriesScreen() {
 
     return [...discoveryRecords]
       .filter((record) => {
-        const category =
-          record.categoryId ?? discoveryCategories[record.speciesId];
-
         const matchesCategory =
-          selectedCategory === 'all' || category === selectedCategory;
+          selectedCategory === 'all' || record.categoryId === selectedCategory;
 
         const matchesSearch =
           !query ||
@@ -56,7 +53,7 @@ export default function DiscoveriesScreen() {
         (a, b) =>
           new Date(b.date).getTime() - new Date(a.date).getTime(),
       );
-  }, [discoveryRecords, discoveryCategories, search, selectedCategory]);
+  }, [discoveryRecords, search, selectedCategory]);
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>

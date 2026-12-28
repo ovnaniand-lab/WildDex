@@ -1,4 +1,5 @@
 
+import PrimaryButton from '@/components/PrimaryButton';
 import { Colors, Radius, Spacing, Typography } from '@/constants/theme';
 import { useWildDex } from '@/hooks/useWildDexState';
 import { Image } from 'expo-image';
@@ -145,6 +146,17 @@ export default function DiscoveryDetailsScreen() {
               </View>
             )}
           </View>
+
+          {record.sourceUid ? (
+            <PrimaryButton
+              label="View in encyclopedia"
+              variant="secondary"
+              onPress={() =>
+                router.push({ pathname: '/species/live', params: { uid: record.sourceUid } })
+              }
+              accessibilityLabel={`Open ${record.scientificName} in the encyclopedia`}
+            />
+          ) : null}
 
           <Text style={styles.footer}>
             This discovery is saved locally on your device.

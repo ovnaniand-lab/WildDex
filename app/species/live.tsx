@@ -15,7 +15,7 @@ import ScreenHeader from '@/components/ScreenHeader';
 import { CardShadow, Colors, Radius, SoftShadow, Spacing, Typography } from '@/constants/theme';
 import { useRepositoryData } from '@/hooks/useRepositories';
 import { useWildDex } from '@/hooks/useWildDexState';
-import { formatCount } from '@/utils/status';
+import { formatCount } from '@/utils/format';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -25,15 +25,7 @@ import { Linking, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimens
 import { getSpeciesByUid, recordSpeciesView, type SpeciesDetail } from '@/src/api/encyclopedia';
 import type { RegionContext } from '@/src/api/types';
 import { countryByCode } from '@/src/api/countries';
-
-const REGION_BY_CONTINENT: Record<string, string> = {
-  Europe: 'western-europe',
-  'South America': 'amazon-basin',
-  Africa: 'east-african-savanna',
-  'North America': 'boreal-canada',
-  Asia: 'southeast-asia',
-  Oceania: 'australian-bush',
-};
+import { regionIdForContinent } from '@/data/catalog';
 
 // Semantic aliases so the profile matches the WildDex design system.
 const palette = {
@@ -59,7 +51,7 @@ export default function LiveSpeciesProfileScreen() {
   const router = useRouter();
   const { width } = useWindowDimensions();
   const {
-  hasDiscovery,
+  isDiscovered,
   saveDiscoveryRecord,
   regionMode,
   selectedCountryCode,
@@ -73,9 +65,8 @@ const selectedCountry =
     ? countryByCode(selectedCountryCode)
     : undefined;
 
-const discoveryRegionId = selectedCountry
-  ? REGION_BY_CONTINENT[selectedCountry.continent]
-  : selectedRegionId;
+const discoveryRegionId =
+  regionIdForContinent(selectedCountry?.continent) ?? selectedRegionId;
 
   const region: RegionContext | undefined =
     regionMode === 'gps' && gpsPoint
@@ -88,6 +79,8 @@ const discoveryRegionId = selectedCountry
   const species = state.data;
 
   const [galleryIndex, setGalleryIndex] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   useEffect(() => setGalleryIndex(0), [uid]);
 
   // Record view for Home's "Recently viewed" (fire-and-forget).
@@ -123,7 +116,7 @@ const discoveryRegionId = selectedCountry
 
   const heroH = Math.round(width * 0.62);
   const photo = species.photos[galleryIndex] ?? species.photos[0];
-  const saved = hasDiscovery(species.uid);
+  const saved = isDiscovered(species.scientificName);
 
   return (
     <View style={styles.safe}>
@@ -302,21 +295,30 @@ const discoveryRegionId = selectedCountry
         <View style={styles.cta}>
           <PrimaryButton
             label={saved ? '✓ Saved to your collections' : '💾 Save Discovery'}
+            loading={saving}
             onPress={() => {
-              if (!saved) {
-    void saveDiscoveryRecord({
-      speciesId: species.uid,
-      scientificName: species.scientificName,
-      commonName: species.commonName,
-       source: 'encyclopedia',
-      categoryId: species.categoryId,
-      countryCode: regionMode === 'manual' ? selectedCountryCode : undefined,
-      regionId: discoveryRegionId,
-    });
-  }
-}}
+              if (saved || saving) return;
+              setSaving(true);
+              setSaveError(null);
+              saveDiscoveryRecord({
+                scientificName: species.scientificName,
+                commonName: species.commonName,
+                source: 'encyclopedia',
+                sourceUid: species.uid,
+                categoryId: species.categoryId,
+                countryCode: regionMode === 'manual' ? selectedCountryCode : undefined,
+                regionId: discoveryRegionId,
+              })
+                .catch((error: unknown) => {
+                  setSaveError(
+                    error instanceof Error ? error.message : 'Could not save this discovery. Please try again.',
+                  );
+                })
+                .finally(() => setSaving(false));
+            }}
             disabled={saved}
           />
+          {saveError ? <Text style={styles.saveError}>{saveError}</Text> : null}
         </View>
         <Text style={styles.footnote}>Species recorded by the global biodiversity community. Help us keep nature wonder full →</Text>
         <View style={{ height: Spacing.xl }} />
@@ -361,6 +363,7 @@ function SourceLink({ icon, label, href }: { icon: string; label: string; href: 
 }
 
 const styles = StyleSheet.create({
+  saveError: { color: '#A12B2B', fontSize: 13, fontWeight: '600', textAlign: 'center', marginTop: Spacing.sm },
   safe: { flex: 1, backgroundColor: Colors.warmCream },
   loadingCenter: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   loadingText: { ...Typography.caption, color: palette.muted },

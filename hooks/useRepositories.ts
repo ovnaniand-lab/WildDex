@@ -1,6 +1,6 @@
 /**
- * Small generic async-data hook for the Phase-1 preview repository.
- * Re-renders when `deps` change and cancels stale results.
+ * Small generic async-data hook: runs `fetcher`, tracks loading/error state,
+ * re-runs when `deps` change and ignores stale results.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 
