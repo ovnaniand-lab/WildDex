@@ -71,7 +71,6 @@ export default function RootLayout() {
           name="location"
           options={{ presentation: 'modal' }}
         />
-        <Stack.Screen name="species/[id]" />
         <Stack.Screen
           name="settings"
           options={{ presentation: 'modal' }}

@@ -5,7 +5,7 @@
 import PrimaryButton from '@/components/PrimaryButton';
 import ScreenHeader from '@/components/ScreenHeader';
 import { CardShadow, Colors, Radius, Spacing, Typography } from '@/constants/theme';
-import { repository } from '@/data/repository';
+import { getRegionById } from '@/data/catalog';
 import { useWildDex } from '@/hooks/useWildDexState';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useRouter } from 'expo-router';
@@ -15,9 +15,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 export default function SettingsScreen() {
   const router = useRouter();
-  const { selectedRegionId, discoveries, resetLocalData } = useWildDex();
+  const { selectedRegionId, discoveryRecords, resetLocalData } = useWildDex();
   const [resetting, setResetting] = useState(false);
-  const region = repository.getRegionById(selectedRegionId);
+  const region = getRegionById(selectedRegionId);
 
   const performReset = async () => {
     setResetting(true);
@@ -62,7 +62,7 @@ export default function SettingsScreen() {
         <View style={[styles.infoCard, CardShadow]}>
           <Text style={styles.infoTitle}>Your data</Text>
           <Text style={styles.infoBody}>
-            {discoveries.length} discovery record(s) saved locally. Cloud sync, accounts and privacy
+            {discoveryRecords.length} discovery record(s) saved locally. Cloud sync, accounts and privacy
             controls will be provided by the WildDex backend in Phase 2.
           </Text>
         </View>

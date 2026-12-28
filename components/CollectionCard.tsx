@@ -7,7 +7,8 @@ interface Props {
   subtitle?: string;
   emoji: string;
   discovered: number;
-  total: number;
+  /** Next milestone, the target the progress bar fills toward. */
+  goal: number;
   locked?: boolean;
   onPress: () => void;
 }
@@ -18,15 +19,15 @@ export default function CollectionCard({
   subtitle,
   emoji,
   discovered,
-  total,
+  goal,
   locked,
   onPress,
 }: Props) {
-  const progress = total > 0 ? discovered / total : 0;
+  const progress = goal > 0 ? Math.min(discovered / goal, 1) : 0;
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${title}${locked ? ', locked' : ''}, ${discovered} of ${total} discovered`}
+      accessibilityLabel={`${title}${locked ? ', locked' : ''}, ${discovered} discovered, next milestone ${goal}`}
       onPress={onPress}
       style={({ pressed }) => [styles.card, CardShadow, pressed && styles.pressed]}
     >
@@ -45,14 +46,14 @@ export default function CollectionCard({
           ) : null}
         </View>
         <Text style={styles.ratio}>
-          {discovered}/{total}
+          {discovered}/{goal}
         </Text>
       </View>
       <ProgressBar
         progress={progress}
         height={8}
         color={locked ? Colors.leafGreen : Colors.goldenAmber}
-        accessibleLabel={`${Math.round(progress * 100)} percent discovered`}
+        accessibleLabel={`${discovered} of ${goal} toward the next milestone`}
       />
       {locked ? <Text style={styles.lockNote}>Discover species to unlock this collection</Text> : null}
     </Pressable>

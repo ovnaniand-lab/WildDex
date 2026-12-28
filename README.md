@@ -165,8 +165,15 @@ The project currently includes automated tests covering:
 - iNaturalist integration.
 - Encyclopedia functionality.
 - Infinite species loading.
+- Canonical species keys and the one-time data migration.
+- Local state: hydration, migration, saving and reset.
+- Region counting, milestones and achievements.
 
-Latest verified result: **20 tests passed across 6 test files.**
+Latest verified result: **57 tests passed across 11 test files.**
+
+## 🧬 Data model
+
+Every discovery is one record per species, keyed by a canonical species key derived from the scientific name (`sp:quercus_robur`). A species saved from Pl@ntNet, iNaturalist or GBIF is the same record. Older saved data is migrated automatically on first launch (`data/migration.ts`).
 
 ## 📁 Project Structure
 

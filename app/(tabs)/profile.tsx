@@ -1,5 +1,5 @@
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Alert,
   Pressable,
@@ -10,21 +10,16 @@ import {
   View,
 } from 'react-native';
 import { countryByCode } from '@/src/api/countries';
-import { SPECIES } from '@/data/previewData';
-import { getSpeciesByUid } from '@/src/api/encyclopedia';
-import { calculateAchievementProgress } from '@/utils/achievements';
+import { calculateAchievementProgress, countByCategory } from '@/utils/achievements';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useRouter } from 'expo-router';
 
-import LoadingState from '@/components/LoadingState';
 import ProgressBar from '@/components/ProgressBar';
 import { CardShadow, Colors, Radius, Spacing, Typography } from '@/constants/theme';
-import { repository } from '@/data/repository';
-import type { Achievement } from '@/data/types';
-import { useRepositoryData } from '@/hooks/useRepositories';
+import { ACHIEVEMENTS, getRegionById } from '@/data/catalog';
 import { useWildDex } from '@/hooks/useWildDexState';
 
 export default function ProfileScreen() {
@@ -34,29 +29,20 @@ export default function ProfileScreen() {
   regionMode,
   selectedCountryCode,
   gpsPoint,
-  discoveries,
   discoveryRecords,
-  discoveryCategories,
-  saveDiscoveryCategory,
-  hydrated,
   selectedRegionId,
   profile,
   updateProfile,
   saveProfileAvatar,
 } = useWildDex();
 
-  const region = repository.getRegionById(selectedRegionId);
+  const region = getRegionById(selectedRegionId);
   const selectedCountry = countryByCode(selectedCountryCode);
 
 const displayedRegion =
   regionMode === 'gps' && gpsPoint
     ? 'Nearby area'
     : selectedCountry?.name ?? region?.name ?? 'No region selected';
-
-  const achievementsState = useRepositoryData<Achievement[]>(
-    () => repository.getAchievements(),
-    [],
-  );
 
   const [editingName, setEditingName] = useState(false);
   const [nickname, setNickname] = useState(profile.nickname);
@@ -67,106 +53,19 @@ const displayedRegion =
   }, [profile.nickname]);
 
   const achievementProgress = calculateAchievementProgress(
-  achievementsState.data ?? [],
-  discoveries,
+  ACHIEVEMENTS,
   discoveryRecords,
-  discoveryCategories,
 );
 
 const unlockedCount = achievementProgress.filter(
   (achievement) => achievement.unlocked,
 ).length;
 
-const speciesCount = new Set([
-  ...discoveries,
-  ...discoveryRecords.map((record) => record.speciesId),
-]).size;
+const speciesCount = discoveryRecords.length;
+const categoriesFound = countByCategory(discoveryRecords).size;
 const nextAchievement = achievementProgress.find(
   (achievement) => !achievement.unlocked,
 );
-
-const categoryRecoveryInFlight = useRef(new Set<string>());
-
-useEffect(() => {
-  if (!hydrated) return;
-
-  const recordsWithCategories = new Set(
-    discoveryRecords
-      .filter((record) => record.categoryId)
-      .map((record) => record.speciesId),
-  );
-
-  const missingCategories = [...new Set([
-    ...discoveries,
-    ...discoveryRecords.map((record) => record.speciesId),
-  ])].filter(
-    (id) =>
-      !discoveryCategories[id] &&
-      !recordsWithCategories.has(id) &&
-      !categoryRecoveryInFlight.current.has(id),
-  );
-
-  for (const id of missingCategories) {
-    const localSpecies = SPECIES.find((species) => species.id === id);
-
-    if (localSpecies) {
-      categoryRecoveryInFlight.current.add(id);
-
-      void saveDiscoveryCategory(id, localSpecies.categoryId)
-        .finally(() => categoryRecoveryInFlight.current.delete(id));
-
-      continue;
-    }
-
-    if (!id.startsWith('inat:') && !id.startsWith('gbif:')) {
-      continue;
-    }
-
-    categoryRecoveryInFlight.current.add(id);
-  }
-
-  const remoteIds = missingCategories.filter(
-    (id) => id.startsWith('inat:') || id.startsWith('gbif:'),
-  );
-
-  let cancelled = false;
-
-  const recoverRemoteCategories = async () => {
-    const concurrency = 3;
-
-    for (let index = 0; index < remoteIds.length; index += concurrency) {
-      const batch = remoteIds.slice(index, index + concurrency);
-
-      await Promise.all(
-        batch.map(async (id) => {
-          try {
-            const species = await getSpeciesByUid(id);
-
-            if (!cancelled && species) {
-              await saveDiscoveryCategory(id, species.categoryId);
-            }
-          } catch {
-            // Leave the category unknown; a later visit can retry.
-          } finally {
-            categoryRecoveryInFlight.current.delete(id);
-          }
-        }),
-      );
-    }
-  };
-
-  void recoverRemoteCategories();
-
-  return () => {
-    cancelled = true;
-  };
-}, [
-  hydrated,
-  discoveries,
-  discoveryRecords,
-  discoveryCategories,
-  saveDiscoveryCategory,
-]);
 
   const handleSaveNickname = async () => {
     const cleanedName = nickname.trim();
@@ -321,13 +220,13 @@ useEffect(() => {
 
         <View style={styles.statsRow}>
           <View style={[styles.statCard, CardShadow]}>
-            <Text style={styles.statValue}>{discoveries.length}</Text>
+            <Text style={styles.statValue}>{discoveryRecords.length}</Text>
             <Text style={styles.statLabel}>Discoveries</Text>
           </View>
 
           <View style={[styles.statCard, CardShadow]}>
-            <Text style={styles.statValue}>{speciesCount}</Text>
-            <Text style={styles.statLabel}>Species</Text>
+            <Text style={styles.statValue}>{categoriesFound}</Text>
+            <Text style={styles.statLabel}>Categories</Text>
           </View>
 
           <View style={[styles.statCard, CardShadow]}>
@@ -336,17 +235,10 @@ useEffect(() => {
           </View>
         </View>
 
-        <Text style={styles.smallNote}>
-          {discoveryRecords.length} detailed saved species
-        </Text>
-
                 {/* Achievements */}
         <Text style={styles.sectionTitle}>Achievements</Text>
 
-        {achievementsState.loading ? (
-          <LoadingState message="Checking your badges..." />
-        ) : (
-          <View style={styles.achievementGrid}>
+        <View style={styles.achievementGrid}>
             {achievementProgress.map((achievement) => {
               const unit =
                 achievement.id === 'forest-friend'
@@ -385,8 +277,7 @@ useEffect(() => {
                 </View>
               );
             })}
-          </View>
-        )}
+        </View>
 
         {/* Next milestone */}
         <View style={[styles.milestoneCard, CardShadow]}>

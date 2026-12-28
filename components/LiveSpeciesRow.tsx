@@ -1,7 +1,7 @@
 /**
  * LiveSpeciesRow — horizontal carousel of real GBIF/iNaturalist species for
- * the Home dashboard (Phase 2). Renders nothing while loading or when the
- * network fails, so the existing Phase-1 sections stay intact.
+ * the Home dashboard. Renders nothing while loading or when the network
+ * fails, so the rest of the dashboard is never blocked by a spinner.
  */
 import EncyclopediaCard from '@/components/EncyclopediaCard';
 import { Colors, Spacing, Typography } from '@/constants/theme';
@@ -24,7 +24,7 @@ interface Props {
 export default function LiveSpeciesRow({ title, subtitle, buildQuery, emptyMessage }: Props) {
   const [items, setItems] = useState<EncyclopediaSpecies[] | null>(null);
   const router = useRouter();
-  const { hasDiscovery } = useWildDex();
+  const { isDiscovered } = useWildDex();
 
   useEffect(() => {
     let alive = true;
@@ -53,7 +53,7 @@ export default function LiveSpeciesRow({ title, subtitle, buildQuery, emptyMessa
           <View key={s.uid} style={styles.cell}>
             <EncyclopediaCard
               species={s}
-              discovered={hasDiscovery(s.uid)}
+              discovered={isDiscovered(s.scientificName)}
               onPress={() => router.push({ pathname: '/species/live', params: { uid: s.uid } })}
             />
           </View>

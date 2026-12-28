@@ -7,9 +7,9 @@
 
 import { CardShadow, Colors, Radius, Spacing, Typography } from '@/constants/theme';
 import type { SpeciesCategoryId } from '@/data/types';
-import { CATEGORIES } from '@/data/previewData';
+import { CATEGORIES } from '@/data/catalog';
 import type { EncyclopediaSpecies } from '@/src/api/types';
-import { formatCount } from '@/utils/status';
+import { formatCount } from '@/utils/format';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
 import { memo } from 'react';

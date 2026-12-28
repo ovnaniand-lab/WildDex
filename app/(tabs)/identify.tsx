@@ -3,6 +3,7 @@
  * Photos are uploaded only after the user taps Identify Plant.
  */
 import { countryByCode } from '@/src/api/countries';
+import { regionIdForContinent } from '@/data/catalog';
 import EmptyState from '@/components/EmptyState';
 import PrimaryButton from '@/components/PrimaryButton';
 import PlantIdentificationResults, { type PlantSuggestion } from '@/components/PlantIdentificationResults';
@@ -17,15 +18,6 @@ import { useEffect, useRef, useState } from 'react';
 import { identifyPlant } from '@/src/api/plantIdentification';
 import { useLocalSearchParams } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
-
-const REGION_BY_CONTINENT: Record<string, string> = {
-  Europe: 'western-europe',
-  'South America': 'amazon-basin',
-  Africa: 'east-african-savanna',
-  'North America': 'boreal-canada',
-  Asia: 'southeast-asia',
-  Oceania: 'australian-bush',
-};
 
 interface Step {
   icon: keyof typeof Ionicons.glyphMap;
@@ -42,15 +34,12 @@ const STEPS: Step[] = [
   { icon: 'flash-outline', title: 'Get close, get light', body: 'Fill the frame with the animal or plant and use natural daylight where possible.' },
   { icon: 'albums-outline', title: 'Capture one subject', body: 'Clear photos of a single species identify best — avoid busy backgrounds.' },
   { icon: 'leaf-outline', title: 'Add context', body: 'Note habitat (forest floor, pond, sky) — it helps narrow candidates.' },
-  { icon: 'bookmark-outline', title: 'Review your match', body: 'Check the suggested species carefully. Saving discoveries will be added next.' },
+  { icon: 'checkmark-circle-outline', title: 'Review your match', body: 'Compare the suggested species with your photo before you save it to your collection.' },
 ];
-function createPlantNetSpeciesId(scientificName: string): string {
-  return `plantnet:${scientificName.trim().toLowerCase().replace(/\s+/g, '_')}`;
-}
 export default function IdentifyScreen() {
   const {
   saveDiscoveryRecord,
-  discoveryRecords,
+  isDiscovered,
   selectedCountryCode,
   selectedRegionId,
   regionMode,
@@ -61,9 +50,8 @@ const selectedCountry =
     ? countryByCode(selectedCountryCode)
     : undefined;
 
-const discoveryRegionId = selectedCountry
-  ? REGION_BY_CONTINENT[selectedCountry.continent]
-  : selectedRegionId;
+const discoveryRegionId =
+  regionIdForContinent(selectedCountry?.continent) ?? selectedRegionId;
 
 const [saving, setSaving] = useState(false);
 const [saveMessage, setSaveMessage] = useState<string | null>(null);
@@ -148,13 +136,7 @@ const saveSelectedDiscovery = async (includeLocation: boolean) => {
   setSaveMessage(null);
   setSaveError(null);
 
-  const speciesId = createPlantNetSpeciesId(
-    selectedSuggestion.scientificName,
-  );
-
-  const alreadySaved = discoveryRecords.some(
-    (record) => record.speciesId === speciesId,
-  );
+  const alreadySaved = isDiscovered(selectedSuggestion.scientificName);
 
   let location: { lat: number; lon: number } | undefined;
 
@@ -180,7 +162,6 @@ const saveSelectedDiscovery = async (includeLocation: boolean) => {
 
   try {
     await saveDiscoveryRecord({
-      speciesId,
       scientificName: selectedSuggestion.scientificName,
       commonName: selectedSuggestion.commonNames[0] ?? null,
       photoUri: imageUri,
@@ -352,11 +333,7 @@ const handleSaveDiscovery = () => {
   <View style={styles.saveSection}>
     <PrimaryButton
       label={
-        discoveryRecords.some(
-          (record) =>
-            record.speciesId ===
-            createPlantNetSpeciesId(selectedSuggestion.scientificName),
-        )
+        isDiscovered(selectedSuggestion.scientificName)
           ? 'Update Discovery'
           : 'Save Discovery'
       }

@@ -15,7 +15,7 @@ import { CardShadow, Colors, Radius, Spacing, Typography } from '@/constants/the
 import type { SpeciesCategoryId } from '@/data/types';
 import { useWildDex } from '@/hooks/useWildDexState';
 import { useInfiniteSpecies } from '@/hooks/useInfiniteSpecies';
-import { CATEGORIES } from '@/data/previewData';
+import { CATEGORIES } from '@/data/catalog';
 import type { ExploreQuery, RegionContext } from '@/src/api/types';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -32,7 +32,7 @@ const CHIPS: Array<{ id: SpeciesCategoryId | 'all'; name: string; emoji: string 
 export default function ExploreScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ category?: string }>();
-  const { hasDiscovery, regionMode, selectedCountryCode, gpsPoint, radiusKm } = useWildDex();
+  const { isDiscovered, regionMode, selectedCountryCode, gpsPoint, radiusKm } = useWildDex();
 
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -97,7 +97,7 @@ const renderSpecies = useCallback(
     <View style={styles.cell}>
       <EncyclopediaCard
         species={item}
-        discovered={hasDiscovery(item.uid)}
+        discovered={isDiscovered(item.scientificName)}
         onPress={() =>
           router.push({
             pathname: '/species/live',
@@ -107,7 +107,7 @@ const renderSpecies = useCallback(
       />
     </View>
   ),
-  [hasDiscovery, router]
+  [isDiscovered, router]
 );
 
   return (
