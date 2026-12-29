@@ -19,7 +19,7 @@ import {
 } from 'react';
 
 import { DEFAULT_REGION_ID } from '@/data/catalog';
-import { migrateDiscoveries, SCHEMA_VERSION } from '@/data/migration';
+import { formatMigrationSummary, migrateDiscoveries, SCHEMA_VERSION } from '@/data/migration';
 import type { DiscoveryRecord, GpsPoint } from '@/data/types';
 import { getSpeciesByUid } from '@/src/api/encyclopedia';
 import { isSpeciesKey, speciesKeyFromName } from '@/utils/speciesKey';
@@ -32,6 +32,7 @@ const SCHEMA_VERSION_KEY = 'wilddex.schemaVersion';
 const DISCOVERY_RECORDS_KEY = 'wilddex.discoveryRecords';
 /** Unresolved pre-schema-2 encyclopedia ids that still need a name lookup. */
 const PENDING_LEGACY_KEY = 'wilddex.pendingLegacyIds';
+const MIGRATION_SUMMARY_KEY = 'wilddex.migrationSummary';
 /** Pre-schema-2 keys: read once by the migration, then removed. */
 const LEGACY_DISCOVERIES_KEY = 'wilddex.discoveries';
 const LEGACY_CATEGORIES_KEY = 'wilddex.discoveryCategories';
@@ -74,6 +75,8 @@ interface WildDexState {
   saveProfileAvatar: (sourceUri: string) => Promise<void>;
   hydrated: boolean;
   onboarded: boolean;
+  /** Report of the one-time data upgrade; undefined if there was nothing to upgrade. */
+  migrationSummary?: string;
   selectedRegionId: string;
   /** One record per species, in the order they were first saved. */
   discoveryRecords: DiscoveryRecord[];
@@ -179,6 +182,8 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
   const [radiusKm, setRadiusKmState] = useState<number>(DEFAULT_RADIUS_KM);
   const [profile, setProfile] = useState<PersonalProfile>({ nickname: 'Nature Explorer' });
 
+  const [migrationSummary, setMigrationSummary] = useState<string | undefined>();
+
   const recordsRef = useRef<DiscoveryRecord[]>([]);
   const pendingLegacyRef = useRef<string[]>([]);
   /** Serialises saves and resets so they can never interleave. */
@@ -235,9 +240,11 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
         if (recordsUnreadable) {
           hydrateFailedRef.current = true;
           records = [];
+          setMigrationSummary('Data upgrade paused: saved discoveries could not be read (nothing was changed).');
         } else if (Number(rawVersion) >= SCHEMA_VERSION) {
           const parsedPending = parseJson(rawPending);
           pending = isStringArray(parsedPending) ? parsedPending : [];
+          setMigrationSummary((await AsyncStorage.getItem(MIGRATION_SUMMARY_KEY)) ?? undefined);
         } else {
           // First launch on schema 2: move old data onto canonical species keys.
           const parsedIds = parseJson(rawLegacyIds);
@@ -251,10 +258,28 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
           records = result.records;
           pending = result.unresolvedIds;
 
+          // Fresh installs have nothing to report. A summary from an earlier,
+          // interrupted run is kept: it saw the original data.
+          let summary = (await AsyncStorage.getItem(MIGRATION_SUMMARY_KEY)) ?? undefined;
+          if (!summary && (rawRecords !== null || rawLegacyIds !== null)) {
+            const oldRecords = Array.isArray(parsedRecords) ? parsedRecords.length : 0;
+            summary = formatMigrationSummary({
+              date: new Date().toISOString(),
+              oldRecords,
+              species: records.length,
+              merged: result.mergedCount,
+              addedFromLegacy: result.addedFromLegacyCount,
+              unreadable: oldRecords - storedRecords.length,
+              lookups: pending.length,
+            });
+          }
+          setMigrationSummary(summary);
+
           try {
             await AsyncStorage.multiSet([
               [DISCOVERY_RECORDS_KEY, JSON.stringify(records)],
               [PENDING_LEGACY_KEY, JSON.stringify(pending)],
+              ...(summary ? [[MIGRATION_SUMMARY_KEY, summary] as [string, string]] : []),
             ]);
             await AsyncStorage.multiRemove([LEGACY_DISCOVERIES_KEY, LEGACY_CATEGORIES_KEY]);
             // Only after the new data is safely stored.
@@ -499,6 +524,7 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
     pendingLegacyRef.current = [];
     hydrateFailedRef.current = false; // storage is now empty and safe to write
     setDiscoveryRecords([]);
+    setMigrationSummary(undefined);
     setProfile({ nickname: 'Nature Explorer' });
     setSelectedRegionId(DEFAULT_REGION_ID);
     setSelectedCountryCode(undefined);
@@ -547,6 +573,7 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
       saveProfileAvatar,
       hydrated,
       onboarded,
+      migrationSummary,
       selectedRegionId,
       discoveryRecords,
       setRegion,
@@ -564,6 +591,7 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
       setRadiusKm,
     }),
     [
+      migrationSummary,
       profile,
       updateProfile,
       saveProfileAvatar,

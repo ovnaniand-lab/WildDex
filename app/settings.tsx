@@ -15,7 +15,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 export default function SettingsScreen() {
   const router = useRouter();
-  const { selectedRegionId, discoveryRecords, resetLocalData } = useWildDex();
+  const { selectedRegionId, discoveryRecords, migrationSummary, resetLocalData } = useWildDex();
   const [resetting, setResetting] = useState(false);
   const region = getRegionById(selectedRegionId);
 
@@ -65,6 +65,11 @@ export default function SettingsScreen() {
             {discoveryRecords.length} discovery record(s) saved locally. Cloud sync, accounts and privacy
             controls will be provided by the WildDex backend in Phase 2.
           </Text>
+          {migrationSummary ? (
+            <Text style={styles.infoBody} selectable>
+              {migrationSummary}
+            </Text>
+          ) : null}
         </View>
 
         <PrimaryButton
