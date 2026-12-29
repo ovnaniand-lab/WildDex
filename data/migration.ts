@@ -64,6 +64,27 @@ export interface MigrationResult {
   unresolvedIds: string[];
   /** Photos of records that were merged away; the caller may delete them. */
   discardedPhotoUris: string[];
+  /** Records folded into another record of the same species. */
+  mergedCount: number;
+  /** Records created from legacy ids that had none. */
+  addedFromLegacyCount: number;
+}
+
+/** The one-line report shown in Settings after the upgrade. */
+export function formatMigrationSummary(counts: {
+  date: string;
+  oldRecords: number;
+  species: number;
+  merged: number;
+  addedFromLegacy: number;
+  unreadable: number;
+  lookups: number;
+}): string {
+  return (
+    `Upgraded ${counts.date.slice(0, 10)}: ${counts.oldRecords} old records -> ${counts.species} species ` +
+    `(${counts.merged} merged, ${counts.addedFromLegacy} recovered, ` +
+    `${counts.unreadable} unreadable removed, ${counts.lookups} sent to online lookup)`
+  );
 }
 
 function timeOf(record: DiscoveryRecord): number {
@@ -183,5 +204,11 @@ export function migrateDiscoveries(input: MigrationInput): MigrationResult {
     discardedPhotoUris.push(...result.discardedPhotoUris);
   }
 
-  return { records: merged, unresolvedIds, discardedPhotoUris };
+  return {
+    records: merged,
+    unresolvedIds,
+    discardedPhotoUris,
+    mergedCount: rekeyed.length + synthesized.length - merged.length,
+    addedFromLegacyCount: synthesized.length,
+  };
 }

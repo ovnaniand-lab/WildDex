@@ -1,6 +1,52 @@
-import { describe, expect, it } from 'vitest';
+// @vitest-environment jsdom
+import { renderHook, waitFor } from '@testing-library/react';
+import { createElement, type ReactNode } from 'react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { migrateDiscoveries } from '../data/migration';
 import type { DiscoveryRecord } from '../data/types';
+
+const { store, deleted } = vi.hoisted(() => ({
+  store: new Map<string, string>(),
+  deleted: [] as string[],
+}));
+
+vi.mock('@react-native-async-storage/async-storage', () => ({
+  default: {
+    getItem: async (key: string) => store.get(key) ?? null,
+    setItem: async (key: string, value: string) => void store.set(key, value),
+    removeItem: async (key: string) => void store.delete(key),
+    multiSet: async (pairs: [string, string][]) => pairs.forEach(([k, v]) => store.set(k, v)),
+    multiRemove: async (keys: string[]) => keys.forEach((k) => store.delete(k)),
+    getAllKeys: async () => [...store.keys()],
+  },
+}));
+
+vi.mock('expo-file-system', () => {
+  class Directory {
+    uri: string;
+    exists = false;
+    constructor(base: unknown, name?: string) {
+      this.uri = `${String(base)}${name ?? ''}/`;
+    }
+  }
+  class File {
+    exists = true;
+    constructor(public uri: string) {}
+    delete() {
+      deleted.push(this.uri);
+    }
+  }
+  return { Directory, File, Paths: { document: 'file:///doc/' } };
+});
+
+// Offline: the legacy encyclopedia id must stay queued.
+vi.mock('@/src/api/encyclopedia', () => ({
+  getSpeciesByUid: vi.fn(async () => {
+    throw new Error('offline');
+  }),
+}));
+
+import { useWildDex, WildDexProvider } from '../hooks/useWildDexState';
 
 const NOW = '2026-12-22T10:00:00.000Z';
 
@@ -177,5 +223,132 @@ describe('migrateDiscoveries', () => {
     });
 
     expect(second.records).toEqual(first.records);
+  });
+});
+
+describe('upgrade from an old install (end to end)', () => {
+  const OLD_PHOTO = 'file:///doc/discoveries/oak-old.jpg';
+  const NEW_PHOTO = 'file:///doc/discoveries/oak-new.jpg';
+
+  const oldRecords = [
+    // Duplicate pair: one oak, saved by Pl@ntNet and later by iNaturalist.
+    {
+      id: 'plantnet:quercus_robur',
+      speciesId: 'plantnet:quercus_robur',
+      scientificName: 'Quercus robur',
+      commonName: 'English oak',
+      categoryId: 'plants',
+      regionId: 'western-europe',
+      photoUri: OLD_PHOTO,
+      date: '2026-03-01T00:00:00.000Z',
+      source: 'plantnet',
+    },
+    {
+      id: 'inat:56133',
+      speciesId: 'inat:56133',
+      scientificName: 'Quercus robur L.',
+      commonName: null,
+      photoUri: NEW_PHOTO,
+      date: '2026-05-01T00:00:00.000Z',
+      source: 'encyclopedia',
+    },
+    // No categoryId: it only exists in the old categories map.
+    {
+      id: 'inat:48715',
+      speciesId: 'inat:48715',
+      scientificName: 'Amanita muscaria',
+      commonName: 'Fly agaric',
+      date: '2026-04-01T00:00:00.000Z',
+      source: 'encyclopedia',
+    },
+    // Malformed: no date.
+    { id: 'broken', speciesId: 'broken', scientificName: 'Bellis perennis' },
+  ];
+
+  beforeEach(() => {
+    store.clear();
+    deleted.length = 0;
+    store.set('wilddex.discoveryRecords', JSON.stringify(oldRecords));
+    store.set(
+      'wilddex.discoveries',
+      JSON.stringify(['plantnet:quercus_robur', 'inat:56133', 'inat:48715', 'red-fox', 'inat:999']),
+    );
+    store.set('wilddex.discoveryCategories', JSON.stringify({ 'inat:48715': 'fungi' }));
+    store.set('wilddex.onboarded', 'true');
+  });
+
+  async function launch() {
+    const hook = renderHook(() => useWildDex(), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(WildDexProvider, null, children),
+    });
+    await waitFor(() => expect(hook.result.current.hydrated).toBe(true));
+    await waitFor(() => expect(store.get('wilddex.schemaVersion')).toBe('2'));
+    return hook;
+  }
+
+  it('leaves storage, state and photos in the expected shape, and stays that way', async () => {
+    const first = await launch();
+
+    const expected = [
+      {
+        id: 'sp:quercus_robur',
+        speciesId: 'sp:quercus_robur',
+        scientificName: 'Quercus robur L.',
+        commonName: 'English oak',
+        categoryId: 'plants',
+        regionId: 'western-europe',
+        photoUri: NEW_PHOTO,
+        date: '2026-05-01T00:00:00.000Z',
+        source: 'plantnet',
+        sourceUid: 'inat:56133',
+      },
+      {
+        id: 'sp:amanita_muscaria',
+        speciesId: 'sp:amanita_muscaria',
+        scientificName: 'Amanita muscaria',
+        commonName: 'Fly agaric',
+        categoryId: 'fungi',
+        date: '2026-04-01T00:00:00.000Z',
+        source: 'encyclopedia',
+        sourceUid: 'inat:48715',
+      },
+      {
+        id: 'sp:vulpes_vulpes',
+        speciesId: 'sp:vulpes_vulpes',
+        scientificName: 'Vulpes vulpes',
+        commonName: 'Red Fox',
+        categoryId: 'mammals',
+        date: expect.any(String),
+        source: 'encyclopedia',
+      },
+    ];
+    const summary = expect.stringMatching(
+      /^Upgraded \d{4}-\d{2}-\d{2}: 4 old records -> 3 species \(1 merged, 1 recovered, 1 unreadable removed, 1 sent to online lookup\)$/,
+    );
+
+    // Every WildDex key that exists afterwards, and nothing else.
+    expect([...store.keys()].sort()).toEqual([
+      'wilddex.discoveryRecords',
+      'wilddex.migrationSummary',
+      'wilddex.onboarded',
+      'wilddex.pendingLegacyIds',
+      'wilddex.schemaVersion',
+    ]);
+    expect(JSON.parse(store.get('wilddex.discoveryRecords')!)).toEqual(expected);
+    expect(JSON.parse(store.get('wilddex.pendingLegacyIds')!)).toEqual(['inat:999']);
+    expect(store.get('wilddex.migrationSummary')).toEqual(summary);
+    expect(first.result.current.discoveryRecords).toEqual(expected);
+    expect(first.result.current.migrationSummary).toEqual(summary);
+    expect(first.result.current.onboarded).toBe(true);
+    expect(deleted).toEqual([OLD_PHOTO]);
+
+    // Second launch: nothing changes and the summary is still shown.
+    const snapshot = new Map(store);
+    first.unmount();
+    const second = await launch();
+    await waitFor(() => expect(second.result.current.migrationSummary).toEqual(summary));
+    expect(store).toEqual(snapshot);
+    expect(deleted).toEqual([OLD_PHOTO]);
   });
 });
