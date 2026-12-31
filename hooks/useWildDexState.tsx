@@ -404,7 +404,9 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
             previous && input.source === 'encyclopedia' ? previous.source : input.source,
           categoryId: input.categoryId ?? previous?.categoryId,
           countryCode: input.countryCode ?? previous?.countryCode,
-          regionId: input.regionId ?? previous?.regionId,
+          // Screens fall back to the default region when there is no country, so
+          // a region only counts when a country came with it.
+          regionId: (input.countryCode ? input.regionId : undefined) ?? previous?.regionId,
           sourceUid: input.sourceUid ?? previous?.sourceUid,
         };
 
