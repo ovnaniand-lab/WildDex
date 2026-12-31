@@ -139,6 +139,46 @@ describe('saving', () => {
     expect(result.current.isDiscovered('quercus robur')).toBe(true);
   });
 
+  it('does not file a save without a country under the default region', async () => {
+    const { result } = await mount();
+
+    // What the screens send with GPS mode on, or with no country selected.
+    await act(async () => {
+      await result.current.saveDiscoveryRecord({
+        scientificName: 'Quercus robur',
+        source: 'plantnet',
+        countryCode: undefined,
+        regionId: 'western-europe',
+      });
+    });
+
+    expect(result.current.discoveryRecords[0].regionId).toBeUndefined();
+    expect(JSON.parse(store.get('wilddex.discoveryRecords')!)[0]).not.toHaveProperty('regionId');
+  });
+
+  it('keeps the region of a save that has a country, including on a later save without one', async () => {
+    const { result } = await mount();
+
+    await act(async () => {
+      await result.current.saveDiscoveryRecord({
+        scientificName: 'Quercus robur',
+        source: 'plantnet',
+        countryCode: 'BR',
+        regionId: 'amazon-basin',
+      });
+      await result.current.saveDiscoveryRecord({
+        scientificName: 'Quercus robur',
+        source: 'plantnet',
+        regionId: 'western-europe',
+      });
+    });
+
+    expect(result.current.discoveryRecords[0]).toMatchObject({
+      countryCode: 'BR',
+      regionId: 'amazon-basin',
+    });
+  });
+
   it('does not lose a save when two are started at once', async () => {
     const { result } = await mount();
 
