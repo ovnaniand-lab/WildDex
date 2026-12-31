@@ -7,12 +7,15 @@
  * After migration there are only records, one per species, keyed by
  * `speciesKeyFromName`.
  *
+ * Schema 3 then gives every record a `countries` list (`utils/countryEntries`).
+ *
  * This module is pure (no storage, no network) so it can be tested directly.
  */
+import { combineCountries, countriesOf, withCountries } from '@/utils/countryEntries';
 import { speciesKeyFromName } from '@/utils/speciesKey';
 import type { DiscoveryRecord } from './types';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /**
  * Phase 1 preview species could be saved by slug. They have no record, only an
@@ -45,8 +48,11 @@ const LEGACY_PREVIEW_SPECIES: Record<
   'chestnut-mushroom': { scientificName: 'Pholiota adiposa', commonName: 'Chestnut Mushroom', categoryId: 'fungi' },
 };
 
+/** A record as stored before schema 3. */
+export type StoredRecord = Omit<DiscoveryRecord, 'countries'> & Partial<Pick<DiscoveryRecord, 'countries'>>;
+
 export interface MigrationInput {
-  records: DiscoveryRecord[];
+  records: StoredRecord[];
   /** The old `discoveries[]` id list. */
   legacyIds: string[];
   /** The old `discoveryCategories{}` map, keyed by old species id. */
@@ -116,6 +122,9 @@ export function mergeRecords(group: DiscoveryRecord[]): {
     commonName: firstDefined(sorted.map((r) => r.commonName)) ?? null,
     categoryId: firstDefined(sorted.map((r) => r.categoryId)),
     countryCode: firstDefined(sorted.map((r) => r.countryCode)),
+    // Every duplicate contributes its country, not only the newest one.
+    countries: combineCountries(...sorted.map(countriesOf)),
+    ...(sorted.some((r) => r.geocodePending) ? { geocodePending: true } : {}),
     regionId: firstDefined(sorted.map((r) => r.regionId)),
     photoUri,
     date: latest.date,
@@ -140,7 +149,7 @@ export function migrateDiscoveries(input: MigrationInput): MigrationResult {
   const { records, legacyIds, categories, nowIso } = input;
 
   // 1. Re-key every existing record, keeping the old encyclopedia uid.
-  const rekeyed: DiscoveryRecord[] = records.map((record) => {
+  const rekeyed: StoredRecord[] = records.map((record) => {
     const key = speciesKeyFromName(record.scientificName);
     return {
       ...record,
@@ -155,7 +164,7 @@ export function migrateDiscoveries(input: MigrationInput): MigrationResult {
   // 2. Legacy ids that never had a record.
   const oldRecordIds = new Set(records.map((record) => record.speciesId));
   const knownKeys = new Set(rekeyed.map((record) => record.speciesId));
-  const synthesized: DiscoveryRecord[] = [];
+  const synthesized: Omit<DiscoveryRecord, 'countries'>[] = [];
   const unresolvedIds: string[] = [];
 
   for (const id of new Set(legacyIds)) {
@@ -186,7 +195,7 @@ export function migrateDiscoveries(input: MigrationInput): MigrationResult {
 
   // 3. Group by canonical key and merge duplicates.
   const groups = new Map<string, DiscoveryRecord[]>();
-  for (const record of [...rekeyed, ...synthesized]) {
+  for (const record of [...rekeyed, ...synthesized].map(withCountries)) {
     const group = groups.get(record.speciesId);
     if (group) group.push(record);
     else groups.set(record.speciesId, [record]);
@@ -211,4 +220,10 @@ export function migrateDiscoveries(input: MigrationInput): MigrationResult {
     mergedCount: rekeyed.length + synthesized.length - merged.length,
     addedFromLegacyCount: synthesized.length,
   };
+}
+
+/** The line added to the upgrade summary by the schema 3 step. */
+export function formatCountrySummary(records: DiscoveryRecord[]): string {
+  const assigned = records.filter((record) => record.countries.length > 0).length;
+  return `Countries added: ${assigned} species with a country, ${records.length - assigned} not set`;
 }

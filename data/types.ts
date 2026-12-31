@@ -44,6 +44,20 @@ export interface GpsPoint {
 }
 
 /**
+ * How a country got onto a record: geocoded from its location, chosen by the
+ * user, or carried over from the pre-schema-3 `countryCode` (which only said
+ * which country was being browsed).
+ */
+export type CountrySource = 'gps' | 'user' | 'assumed';
+
+export interface CountryEntry {
+  /** ISO 3166-1 alpha-2, upper case (plus XK). */
+  code: string;
+  source: CountrySource;
+  date: string;
+}
+
+/**
  * One saved discovery. There is exactly one record per species.
  *
  * `speciesId` is the canonical key from `speciesKeyFromName` ("sp:quercus_robur"),
@@ -55,7 +69,13 @@ export interface DiscoveryRecord {
   scientificName: string;
   commonName: string | null;
   categoryId?: string;
+  /** Countries this species was found in. Authoritative from schema 3. */
+  countries: CountryEntry[];
+  /** A newer location still needs geocoding (no permission or offline). */
+  geocodePending?: boolean;
+  /** @deprecated Kept in storage; replaced by `countries`. */
   countryCode?: string;
+  /** @deprecated Kept in storage; regions are being removed. */
   regionId?: string;
   photoUri?: string;
   date: string;
