@@ -45,6 +45,23 @@ vi.mock('expo-file-system', () => {
   return { Directory, File, Paths: { document: 'file:///doc/' } };
 });
 
+const geo = vi.hoisted(() => ({
+  permission: 'granted',
+  code: 'FI' as string | null,
+  calls: 0,
+}));
+
+vi.mock('expo-location', () => ({
+  getForegroundPermissionsAsync: async () => ({ status: geo.permission }),
+  requestForegroundPermissionsAsync: async () => {
+    throw new Error('background work must never prompt');
+  },
+  reverseGeocodeAsync: async () => {
+    geo.calls += 1;
+    return [{ isoCountryCode: geo.code }];
+  },
+}));
+
 vi.mock('@/src/api/encyclopedia', () => ({ getSpeciesByUid: vi.fn(async () => null) }));
 
 import { useWildDex, WildDexProvider } from '../hooks/useWildDexState';
@@ -68,6 +85,9 @@ async function mount() {
 }
 
 beforeEach(() => {
+  geo.permission = 'granted';
+  geo.code = 'FI';
+  geo.calls = 0;
   store.clear();
   gate.key = null;
   gate.wait = null;
@@ -290,5 +310,81 @@ describe('reset', () => {
     });
 
     expect(result.current.discoveryRecords).toHaveLength(1);
+  });
+});
+
+describe('country backfill', () => {
+  const located = {
+    ...oak,
+    id: 'sp:quercus_robur',
+    speciesId: 'sp:quercus_robur',
+    location: { lat: 60.17, lon: 24.94 },
+  };
+  const seed = (extra: object = {}) => {
+    store.set('wilddex.schemaVersion', '2');
+    store.set('wilddex.discoveryRecords', JSON.stringify([{ ...located, ...extra }]));
+  };
+  const saved = () => JSON.parse(store.get('wilddex.discoveryRecords')!)[0];
+  const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+
+  it('geocodes a located record that has no country', async () => {
+    seed();
+    await mount();
+
+    await waitFor(() => expect(saved().countries).toMatchObject([{ code: 'FI', source: 'gps' }]));
+  });
+
+  it('does nothing without permission, and finishes on a later launch', async () => {
+    seed();
+    geo.permission = 'undetermined';
+    const first = await mount();
+    await settle();
+    expect(geo.calls).toBe(0);
+    expect(saved().countries).toEqual([]);
+    first.unmount();
+
+    geo.permission = 'granted';
+    await mount();
+    await waitFor(() => expect(saved().countries).toMatchObject([{ code: 'FI' }]));
+  });
+
+  it('leaves an assumed country alone', async () => {
+    seed({ countryCode: 'EE' });
+    await mount();
+    await settle();
+
+    expect(geo.calls).toBe(0);
+    expect(saved().countries).toMatchObject([{ code: 'EE', source: 'assumed' }]);
+  });
+
+  it('adds the country of a new location to a species that already has one', async () => {
+    const { result } = await mount();
+    await act(async () => {
+      await result.current.saveDiscoveryRecord({
+        scientificName: 'Quercus robur',
+        source: 'plantnet',
+        country: { code: 'EE', source: 'user' },
+      });
+      // Geocoding failed at save time: only the location is known.
+      await result.current.saveDiscoveryRecord({
+        scientificName: 'Quercus robur',
+        source: 'plantnet',
+        location: { lat: 60.17, lon: 24.94 },
+      });
+    });
+
+    await waitFor(() => expect(saved().countries.map((c: { code: string }) => c.code)).toEqual(['EE', 'FI']));
+    expect(saved()).not.toHaveProperty('geocodePending');
+  });
+
+  it('does not bring a record back after a reset', async () => {
+    seed();
+    const { result } = await mount();
+    await act(async () => {
+      await result.current.resetLocalData();
+    });
+    await settle();
+
+    expect(store.has('wilddex.discoveryRecords')).toBe(false);
   });
 });

@@ -29,6 +29,7 @@ import {
 import type { CountryEntry, DiscoveryRecord, GpsPoint } from '@/data/types';
 import { getSpeciesByUid } from '@/src/api/encyclopedia';
 import { combineCountries, withCountries } from '@/utils/countryEntries';
+import { countryFromLocation } from '@/utils/geocode';
 import { isSpeciesKey, speciesKeyFromName } from '@/utils/speciesKey';
 
 export type { DiscoveryRecord, GpsPoint } from '@/data/types';
@@ -208,6 +209,8 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
   const hydrateFailedRef = useRef(false);
   /** Bumped by a reset so the background resolver can tell its work is stale. */
   const resetGenerationRef = useRef(0);
+  /** Locations already looked up this launch, so failures wait for the next. */
+  const geocodedRef = useRef(new Set<string>());
 
   useEffect(() => {
     (async () => {
@@ -528,6 +531,46 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
     [updateRecord],
   );
 
+  // Give located records their country, in the background. Candidates are
+  // records with no country yet, or a newer location still waiting for one.
+  useEffect(() => {
+    if (!hydrated || hydrateFailedRef.current) return;
+    const generation = resetGenerationRef.current;
+
+    for (const { speciesId, location, countries, geocodePending, source } of discoveryRecords) {
+      if (!location || source !== 'plantnet') continue;
+      if (countries.length > 0 && !geocodePending) continue;
+
+      const attempt = `${speciesId}|${location.lat}|${location.lon}`;
+      if (geocodedRef.current.has(attempt)) continue;
+      geocodedRef.current.add(attempt);
+
+      void (async () => {
+        const lookup = await countryFromLocation(location);
+        if (lookup.status === 'unavailable') return;
+
+        await updateRecord(speciesId, (record) => {
+          // A reset, a newer location or the user's own edit makes this stale.
+          if (generation !== resetGenerationRef.current) return undefined;
+          if (record.location?.lat !== location.lat || record.location?.lon !== location.lon) return undefined;
+          if (record.countries.length > 0 && !record.geocodePending) return undefined;
+
+          const { geocodePending: _done, ...rest } = record;
+          return lookup.status === 'ok'
+            ? {
+                ...rest,
+                countries: combineCountries(record.countries, [
+                  { code: lookup.code, source: 'gps', date: record.date },
+                ]),
+              }
+            : rest;
+        });
+      })().catch(() => {
+        // Not stored: the record is still a candidate on the next launch.
+      });
+    }
+  }, [hydrated, discoveryRecords, updateRecord]);
+
   // Name any encyclopedia saves from older versions that had no record. Runs
   // once per launch, in the background; failures stay queued for next time.
   useEffect(() => {
@@ -610,6 +653,7 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
     recordsRef.current = [];
     pendingLegacyRef.current = [];
     hydrateFailedRef.current = false; // storage is now empty and safe to write
+    geocodedRef.current.clear();
     setDiscoveryRecords([]);
     setMigrationSummary(undefined);
     setProfile({ nickname: 'Nature Explorer' });

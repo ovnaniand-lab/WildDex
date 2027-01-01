@@ -44,6 +44,23 @@ vi.mock('expo-file-system', () => {
   return { Directory, File, Paths: { document: 'file:///doc/' } };
 });
 
+const geo = vi.hoisted(() => ({
+  permission: 'granted',
+  code: 'FI' as string | null,
+  calls: 0,
+}));
+
+vi.mock('expo-location', () => ({
+  getForegroundPermissionsAsync: async () => ({ status: geo.permission }),
+  requestForegroundPermissionsAsync: async () => {
+    throw new Error('background work must never prompt');
+  },
+  reverseGeocodeAsync: async () => {
+    geo.calls += 1;
+    return [{ isoCountryCode: geo.code }];
+  },
+}));
+
 // Offline: the legacy encyclopedia id must stay queued.
 vi.mock('@/src/api/encyclopedia', () => ({
   getSpeciesByUid: vi.fn(async () => {
