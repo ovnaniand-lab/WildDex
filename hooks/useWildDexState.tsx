@@ -19,9 +19,17 @@ import {
 } from 'react';
 
 import { DEFAULT_REGION_ID } from '@/data/catalog';
-import { formatMigrationSummary, migrateDiscoveries, SCHEMA_VERSION } from '@/data/migration';
-import type { DiscoveryRecord, GpsPoint } from '@/data/types';
+import {
+  formatCountrySummary,
+  formatMigrationSummary,
+  migrateDiscoveries,
+  SCHEMA_VERSION,
+  type StoredRecord,
+} from '@/data/migration';
+import type { CountryEntry, DiscoveryRecord, GpsPoint } from '@/data/types';
 import { getSpeciesByUid } from '@/src/api/encyclopedia';
+import { combineCountries, withCountries } from '@/utils/countryEntries';
+import { countryFromLocation } from '@/utils/geocode';
 import { isSpeciesKey, speciesKeyFromName } from '@/utils/speciesKey';
 
 export type { DiscoveryRecord, GpsPoint } from '@/data/types';
@@ -63,7 +71,11 @@ export interface SaveDiscoveryRecordInput {
   location?: GpsPoint;
   source: 'plantnet' | 'encyclopedia';
   categoryId?: string;
+  /** Where it was found. Ignored for encyclopedia saves: browsing is not a sighting. */
+  country?: { code: string; source: 'gps' | 'user' };
+  /** @deprecated The screens stop sending these in the UI step. */
   countryCode?: string;
+  /** @deprecated */
   regionId?: string;
   /** Encyclopedia uid ("inat:123" / "gbif:456") when the save came from one. */
   sourceUid?: string;
@@ -82,6 +94,8 @@ interface WildDexState {
   discoveryRecords: DiscoveryRecord[];
   setRegion: (regionId: string) => Promise<void>;
   saveDiscoveryRecord: (input: SaveDiscoveryRecordInput) => Promise<DiscoveryRecord>;
+  /** Replace a species' countries with the user's choice (add, remove, confirm). */
+  setDiscoveryCountries: (speciesId: string, codes: string[]) => Promise<void>;
   /** True when this species is already in the collection (matched by name). */
   isDiscovered: (scientificName: string) => boolean;
   completeOnboarding: () => Promise<void>;
@@ -114,7 +128,7 @@ function isStringRecord(value: unknown): value is Record<string, string> {
 }
 
 /** One malformed record must not take the whole collection down with it. */
-function isDiscoveryRecord(item: unknown): item is DiscoveryRecord {
+function isDiscoveryRecord(item: unknown): item is StoredRecord {
   return (
     !!item &&
     typeof item === 'object' &&
@@ -195,6 +209,8 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
   const hydrateFailedRef = useRef(false);
   /** Bumped by a reset so the background resolver can tell its work is stale. */
   const resetGenerationRef = useRef(0);
+  /** Locations already looked up this launch, so failures wait for the next. */
+  const geocodedRef = useRef(new Set<string>());
 
   useEffect(() => {
     (async () => {
@@ -234,60 +250,79 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
           ? parsedRecords.filter(isDiscoveryRecord)
           : [];
 
-        let records = storedRecords;
+        let records: DiscoveryRecord[] = [];
         let pending: string[] = [];
 
         if (recordsUnreadable) {
           hydrateFailedRef.current = true;
-          records = [];
           setMigrationSummary('Data upgrade paused: saved discoveries could not be read (nothing was changed).');
-        } else if (Number(rawVersion) >= SCHEMA_VERSION) {
+        } else {
+          const version = Number(rawVersion) || 0;
           const parsedPending = parseJson(rawPending);
           pending = isStringArray(parsedPending) ? parsedPending : [];
-          setMigrationSummary((await AsyncStorage.getItem(MIGRATION_SUMMARY_KEY)) ?? undefined);
-        } else {
-          // First launch on schema 2: move old data onto canonical species keys.
-          const parsedIds = parseJson(rawLegacyIds);
-          const parsedCategories = parseJson(rawLegacyCategories);
-          const result = migrateDiscoveries({
-            records: storedRecords,
-            legacyIds: isStringArray(parsedIds) ? parsedIds : [],
-            categories: isStringRecord(parsedCategories) ? parsedCategories : {},
-            nowIso: new Date().toISOString(),
-          });
-          records = result.records;
-          pending = result.unresolvedIds;
-
-          // Fresh installs have nothing to report. A summary from an earlier,
-          // interrupted run is kept: it saw the original data.
           let summary = (await AsyncStorage.getItem(MIGRATION_SUMMARY_KEY)) ?? undefined;
-          if (!summary && (rawRecords !== null || rawLegacyIds !== null)) {
-            const oldRecords = Array.isArray(parsedRecords) ? parsedRecords.length : 0;
-            summary = formatMigrationSummary({
-              date: new Date().toISOString(),
-              oldRecords,
-              species: records.length,
-              merged: result.mergedCount,
-              addedFromLegacy: result.addedFromLegacyCount,
-              unreadable: oldRecords - storedRecords.length,
-              lookups: pending.length,
+          let stored = storedRecords;
+          let discardedPhotoUris: string[] = [];
+
+          // Below 2: move old data onto canonical species keys.
+          if (version < 2) {
+            const parsedIds = parseJson(rawLegacyIds);
+            const parsedCategories = parseJson(rawLegacyCategories);
+            const result = migrateDiscoveries({
+              records: storedRecords,
+              legacyIds: isStringArray(parsedIds) ? parsedIds : [],
+              categories: isStringRecord(parsedCategories) ? parsedCategories : {},
+              nowIso: new Date().toISOString(),
             });
+            stored = result.records;
+            discardedPhotoUris = result.discardedPhotoUris;
+            // An interrupted earlier run may already have queued ids and then
+            // removed the legacy list, so add to the queue, never replace it.
+            pending = [...new Set([...pending, ...result.unresolvedIds])];
+
+            // Fresh installs have nothing to report. A summary from an earlier,
+            // interrupted run is kept: it saw the original data.
+            if (!summary && (rawRecords !== null || rawLegacyIds !== null)) {
+              const oldRecords = Array.isArray(parsedRecords) ? parsedRecords.length : 0;
+              summary = formatMigrationSummary({
+                date: new Date().toISOString(),
+                oldRecords,
+                species: stored.length,
+                merged: result.mergedCount,
+                addedFromLegacy: result.addedFromLegacyCount,
+                unreadable: oldRecords - storedRecords.length,
+                lookups: pending.length,
+              });
+            }
+          }
+
+          // Below 3: every record gets a `countries` list. Applied on every load,
+          // which also repairs records rewritten by an older build.
+          records = stored.map(withCountries);
+
+          if (version < SCHEMA_VERSION && summary && !summary.includes('Countries added')) {
+            summary = `${summary}\n${formatCountrySummary(records)}`;
           }
           setMigrationSummary(summary);
 
-          try {
-            await AsyncStorage.multiSet([
-              [DISCOVERY_RECORDS_KEY, JSON.stringify(records)],
-              [PENDING_LEGACY_KEY, JSON.stringify(pending)],
-              ...(summary ? [[MIGRATION_SUMMARY_KEY, summary] as [string, string]] : []),
-            ]);
-            await AsyncStorage.multiRemove([LEGACY_DISCOVERIES_KEY, LEGACY_CATEGORIES_KEY]);
-            // Only after the new data is safely stored.
-            result.discardedPhotoUris.forEach(deleteManagedPhoto);
-            // Last, so an interrupted migration simply runs again (it is idempotent).
-            await AsyncStorage.setItem(SCHEMA_VERSION_KEY, String(SCHEMA_VERSION));
-          } catch {
-            // Not fully persisted: the migration runs again next launch.
+          if (version < SCHEMA_VERSION) {
+            try {
+              await AsyncStorage.multiSet([
+                [DISCOVERY_RECORDS_KEY, JSON.stringify(records)],
+                // Schema 2 owns the pending queue; the 2 to 3 step leaves it alone.
+                ...(version < 2 ? [[PENDING_LEGACY_KEY, JSON.stringify(pending)] as [string, string]] : []),
+                ...(summary ? [[MIGRATION_SUMMARY_KEY, summary] as [string, string]] : []),
+              ]);
+              if (version < 2) {
+                await AsyncStorage.multiRemove([LEGACY_DISCOVERIES_KEY, LEGACY_CATEGORIES_KEY]);
+                // Only after the new data is safely stored.
+                discardedPhotoUris.forEach(deleteManagedPhoto);
+              }
+              // Last, so an interrupted migration simply runs again (it is idempotent).
+              await AsyncStorage.setItem(SCHEMA_VERSION_KEY, String(SCHEMA_VERSION));
+            } catch {
+              // Not fully persisted: the migration runs again next launch.
+            }
           }
         }
 
@@ -391,14 +426,28 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
           newPhotoUri = await copyDiscoveryPhoto(input.photoUri, speciesId);
         }
 
+        const date = input.date ?? new Date().toISOString();
+        const isSighting = input.source === 'plantnet';
+        const added: CountryEntry[] =
+          isSighting && input.country
+            ? [{ code: input.country.code, source: input.country.source, date }]
+            : [];
+        // A new location without a geocoded country is queued for the backfill.
+        const geocodePending =
+          isSighting && input.location
+            ? input.country?.source !== 'gps'
+            : previous?.geocodePending;
+
         const record: DiscoveryRecord = {
           id: speciesId,
           speciesId,
           scientificName: input.scientificName,
           commonName: input.commonName ?? previous?.commonName ?? null,
           photoUri: newPhotoUri ?? previous?.photoUri,
-          date: input.date ?? new Date().toISOString(),
+          date,
           location: input.location ?? previous?.location,
+          countries: combineCountries(previous?.countries, added),
+          ...(geocodePending ? { geocodePending: true } : {}),
           // A plain encyclopedia save never downgrades an identified discovery.
           source:
             previous && input.source === 'encyclopedia' ? previous.source : input.source,
@@ -442,6 +491,85 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
     },
     [persistSave],
   );
+
+  /** Change one stored record, in the same queue as saves and resets. */
+  const updateRecord = useCallback(
+    (speciesId: string, change: (record: DiscoveryRecord) => DiscoveryRecord | undefined) => {
+      const run = saveQueueRef.current.then(async () => {
+        if (hydrateFailedRef.current) throw new Error('Saved discoveries could not be read.');
+        const current = recordsRef.current.find((record) => record.speciesId === speciesId);
+        const next = current && change(current);
+        if (!next) return;
+        const nextRecords = recordsRef.current.map((record) =>
+          record.speciesId === speciesId ? next : record,
+        );
+        await AsyncStorage.setItem(DISCOVERY_RECORDS_KEY, JSON.stringify(nextRecords));
+        recordsRef.current = nextRecords;
+        setDiscoveryRecords(nextRecords);
+      });
+      saveQueueRef.current = run.catch(() => undefined);
+      return run;
+    },
+    [],
+  );
+
+  const setDiscoveryCountries = useCallback(
+    (speciesId: string, codes: string[]) =>
+      updateRecord(speciesId, (record) => {
+        const now = new Date().toISOString();
+        const countries = combineCountries(
+          codes.map((code) => ({
+            code,
+            source: 'user' as const,
+            date: record.countries.find((entry) => entry.code === code)?.date ?? now,
+          })),
+        );
+        // The user has decided; a queued lookup must not add to their list.
+        const { geocodePending: _done, ...rest } = record;
+        return { ...rest, countries };
+      }),
+    [updateRecord],
+  );
+
+  // Give located records their country, in the background. Candidates are
+  // records with no country yet, or a newer location still waiting for one.
+  useEffect(() => {
+    if (!hydrated || hydrateFailedRef.current) return;
+    const generation = resetGenerationRef.current;
+
+    for (const { speciesId, location, countries, geocodePending, source } of discoveryRecords) {
+      if (!location || source !== 'plantnet') continue;
+      if (countries.length > 0 && !geocodePending) continue;
+
+      const attempt = `${speciesId}|${location.lat}|${location.lon}`;
+      if (geocodedRef.current.has(attempt)) continue;
+      geocodedRef.current.add(attempt);
+
+      void (async () => {
+        const lookup = await countryFromLocation(location);
+        if (lookup.status === 'unavailable') return;
+
+        await updateRecord(speciesId, (record) => {
+          // A reset, a newer location or the user's own edit makes this stale.
+          if (generation !== resetGenerationRef.current) return undefined;
+          if (record.location?.lat !== location.lat || record.location?.lon !== location.lon) return undefined;
+          if (record.countries.length > 0 && !record.geocodePending) return undefined;
+
+          const { geocodePending: _done, ...rest } = record;
+          return lookup.status === 'ok'
+            ? {
+                ...rest,
+                countries: combineCountries(record.countries, [
+                  { code: lookup.code, source: 'gps', date: record.date },
+                ]),
+              }
+            : rest;
+        });
+      })().catch(() => {
+        // Not stored: the record is still a candidate on the next launch.
+      });
+    }
+  }, [hydrated, discoveryRecords, updateRecord]);
 
   // Name any encyclopedia saves from older versions that had no record. Runs
   // once per launch, in the background; failures stay queued for next time.
@@ -525,6 +653,7 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
     recordsRef.current = [];
     pendingLegacyRef.current = [];
     hydrateFailedRef.current = false; // storage is now empty and safe to write
+    geocodedRef.current.clear();
     setDiscoveryRecords([]);
     setMigrationSummary(undefined);
     setProfile({ nickname: 'Nature Explorer' });
@@ -580,6 +709,7 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
       discoveryRecords,
       setRegion,
       saveDiscoveryRecord,
+      setDiscoveryCountries,
       isDiscovered,
       completeOnboarding,
       resetLocalData,
@@ -603,6 +733,7 @@ export function WildDexProvider({ children }: { children: ReactNode }) {
       discoveryRecords,
       setRegion,
       saveDiscoveryRecord,
+      setDiscoveryCountries,
       isDiscovered,
       completeOnboarding,
       resetLocalData,

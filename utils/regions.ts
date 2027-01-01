@@ -38,3 +38,20 @@ export function countDiscoveriesInContext(
     }
   }).length;
 }
+
+/** Species count per country code. A species counts once in each of its countries. */
+export function countByCountry(
+  records: Pick<DiscoveryRecord, 'countries'>[],
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const record of records) {
+    for (const code of new Set(record.countries.map((entry) => entry.code))) {
+      counts.set(code, (counts.get(code) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+export function countWithoutCountry(records: Pick<DiscoveryRecord, 'countries'>[]): number {
+  return records.filter((record) => record.countries.length === 0).length;
+}

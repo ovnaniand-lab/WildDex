@@ -3,17 +3,22 @@ import { renderHook, waitFor } from '@testing-library/react';
 import { createElement, type ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { migrateDiscoveries } from '../data/migration';
-import type { DiscoveryRecord } from '../data/types';
+import type { StoredRecord } from '../data/migration';
 
 const { store, deleted } = vi.hoisted(() => ({
   store: new Map<string, string>(),
   deleted: [] as string[],
 }));
+/** Writes to this key fail, to interrupt a migration. */
+let failKey: string | null = null;
 
 vi.mock('@react-native-async-storage/async-storage', () => ({
   default: {
     getItem: async (key: string) => store.get(key) ?? null,
-    setItem: async (key: string, value: string) => void store.set(key, value),
+    setItem: async (key: string, value: string) => {
+      if (key === failKey) throw new Error('disk full');
+      store.set(key, value);
+    },
     removeItem: async (key: string) => void store.delete(key),
     multiSet: async (pairs: [string, string][]) => pairs.forEach(([k, v]) => store.set(k, v)),
     multiRemove: async (keys: string[]) => keys.forEach((k) => store.delete(k)),
@@ -39,6 +44,23 @@ vi.mock('expo-file-system', () => {
   return { Directory, File, Paths: { document: 'file:///doc/' } };
 });
 
+const geo = vi.hoisted(() => ({
+  permission: 'granted',
+  code: 'FI' as string | null,
+  calls: 0,
+}));
+
+vi.mock('expo-location', () => ({
+  getForegroundPermissionsAsync: async () => ({ status: geo.permission }),
+  requestForegroundPermissionsAsync: async () => {
+    throw new Error('background work must never prompt');
+  },
+  reverseGeocodeAsync: async () => {
+    geo.calls += 1;
+    return [{ isoCountryCode: geo.code }];
+  },
+}));
+
 // Offline: the legacy encyclopedia id must stay queued.
 vi.mock('@/src/api/encyclopedia', () => ({
   getSpeciesByUid: vi.fn(async () => {
@@ -50,7 +72,7 @@ import { useWildDex, WildDexProvider } from '../hooks/useWildDexState';
 
 const NOW = '2026-12-22T10:00:00.000Z';
 
-function record(overrides: Partial<DiscoveryRecord>): DiscoveryRecord {
+function record(overrides: Partial<StoredRecord>): StoredRecord {
   return {
     id: 'x',
     speciesId: 'x',
@@ -283,7 +305,7 @@ describe('upgrade from an old install (end to end)', () => {
         createElement(WildDexProvider, null, children),
     });
     await waitFor(() => expect(hook.result.current.hydrated).toBe(true));
-    await waitFor(() => expect(store.get('wilddex.schemaVersion')).toBe('2'));
+    await waitFor(() => expect(store.get('wilddex.schemaVersion')).toBe('3'));
     return hook;
   }
 
@@ -302,6 +324,7 @@ describe('upgrade from an old install (end to end)', () => {
         date: '2026-05-01T00:00:00.000Z',
         source: 'plantnet',
         sourceUid: 'inat:56133',
+        countries: [],
       },
       {
         id: 'sp:amanita_muscaria',
@@ -312,6 +335,7 @@ describe('upgrade from an old install (end to end)', () => {
         date: '2026-04-01T00:00:00.000Z',
         source: 'encyclopedia',
         sourceUid: 'inat:48715',
+        countries: [],
       },
       {
         id: 'sp:vulpes_vulpes',
@@ -321,10 +345,11 @@ describe('upgrade from an old install (end to end)', () => {
         categoryId: 'mammals',
         date: expect.any(String),
         source: 'encyclopedia',
+        countries: [],
       },
     ];
     const summary = expect.stringMatching(
-      /^Upgraded \d{4}-\d{2}-\d{2}: 4 old records -> 3 species \(1 merged, 1 recovered, 1 unreadable removed, 1 sent to online lookup\)$/,
+      /^Upgraded \d{4}-\d{2}-\d{2}: 4 old records -> 3 species \(1 merged, 1 recovered, 1 unreadable removed, 1 sent to online lookup\)\nCountries added: 0 species with a country, 3 not set$/,
     );
 
     // Every WildDex key that exists afterwards, and nothing else.
@@ -350,5 +375,116 @@ describe('upgrade from an old install (end to end)', () => {
     await waitFor(() => expect(second.result.current.migrationSummary).toEqual(summary));
     expect(store).toEqual(snapshot);
     expect(deleted).toEqual([OLD_PHOTO]);
+  });
+});
+
+describe('mergeRecords countries', () => {
+  it('keeps the country of every duplicate as assumed', () => {
+    const result = migrateDiscoveries({
+      records: [
+        record({ speciesId: 'plantnet:quercus_robur', countryCode: 'FI', date: '2026-03-01T00:00:00.000Z' }),
+        record({ speciesId: 'inat:1', countryCode: 'ee', date: '2026-05-01T00:00:00.000Z' }),
+      ],
+      legacyIds: [],
+      categories: {},
+      nowIso: NOW,
+    });
+
+    expect(result.records[0].countries).toEqual([
+      { code: 'EE', source: 'assumed', date: '2026-05-01T00:00:00.000Z' },
+      { code: 'FI', source: 'assumed', date: '2026-03-01T00:00:00.000Z' },
+    ]);
+  });
+});
+
+describe('schema 2 to 3', () => {
+  const schema2 = [
+    {
+      id: 'sp:quercus_robur',
+      speciesId: 'sp:quercus_robur',
+      scientificName: 'Quercus robur',
+      commonName: 'English oak',
+      countryCode: 'FI',
+      regionId: 'western-europe',
+      date: '2026-03-01T00:00:00.000Z',
+      source: 'plantnet',
+    },
+    {
+      id: 'sp:bellis_perennis',
+      speciesId: 'sp:bellis_perennis',
+      scientificName: 'Bellis perennis',
+      commonName: null,
+      date: '2026-04-01T00:00:00.000Z',
+      source: 'plantnet',
+    },
+  ];
+
+  beforeEach(() => {
+    store.clear();
+    deleted.length = 0;
+    failKey = null;
+    store.set('wilddex.schemaVersion', '2');
+    store.set('wilddex.discoveryRecords', JSON.stringify(schema2));
+    store.set('wilddex.pendingLegacyIds', JSON.stringify(['inat:999', 'gbif:5']));
+    store.set('wilddex.migrationSummary', 'Upgraded earlier');
+  });
+
+  async function launch() {
+    const hook = renderHook(() => useWildDex(), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(WildDexProvider, null, children),
+    });
+    await waitFor(() => expect(hook.result.current.hydrated).toBe(true));
+    return hook;
+  }
+  const stored = () => JSON.parse(store.get('wilddex.discoveryRecords')!);
+  const expectedCountries = [
+    [{ code: 'FI', source: 'assumed', date: '2026-03-01T00:00:00.000Z' }],
+    [],
+  ];
+
+  it('adds countries, keeps pending ids and old fields, and appends to the summary', async () => {
+    await launch();
+
+    expect(store.get('wilddex.schemaVersion')).toBe('3');
+    expect(stored().map((r: { countries: unknown }) => r.countries)).toEqual(expectedCountries);
+    expect(stored()[0]).toMatchObject({ countryCode: 'FI', regionId: 'western-europe' });
+    expect(JSON.parse(store.get('wilddex.pendingLegacyIds')!)).toEqual(['inat:999', 'gbif:5']);
+    expect(store.get('wilddex.migrationSummary')).toBe(
+      'Upgraded earlier\nCountries added: 1 species with a country, 1 not set',
+    );
+  });
+
+  it('writes records before the version, and finishes on the next launch if interrupted', async () => {
+    failKey = 'wilddex.schemaVersion';
+    const first = await launch();
+
+    expect(stored().map((r: { countries: unknown }) => r.countries)).toEqual(expectedCountries);
+    expect(store.get('wilddex.schemaVersion')).toBe('2');
+    first.unmount();
+
+    failKey = null;
+    await launch();
+    expect(store.get('wilddex.schemaVersion')).toBe('3');
+    expect(stored().map((r: { countries: unknown }) => r.countries)).toEqual(expectedCountries);
+    expect(JSON.parse(store.get('wilddex.pendingLegacyIds')!)).toEqual(['inat:999', 'gbif:5']);
+    expect(store.get('wilddex.migrationSummary')!.match(/Countries added/g)).toHaveLength(1);
+  });
+
+  it('keeps queued ids when a schema 2 run died after removing the legacy list', async () => {
+    store.delete('wilddex.schemaVersion'); // records and queue written, version not
+
+    await launch();
+
+    expect(JSON.parse(store.get('wilddex.pendingLegacyIds')!)).toEqual(['inat:999', 'gbif:5']);
+    expect(store.get('wilddex.schemaVersion')).toBe('3');
+  });
+
+  it('repairs records written by an older build after the upgrade', async () => {
+    store.set('wilddex.schemaVersion', '3');
+
+    const { result } = await launch();
+
+    expect(result.current.discoveryRecords.map((r) => r.countries)).toEqual(expectedCountries);
   });
 });

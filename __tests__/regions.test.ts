@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { countDiscoveriesInContext, distanceKm } from '../utils/regions';
+import { countByCountry, countDiscoveriesInContext, countWithoutCountry, distanceKm } from '../utils/regions';
 import { nextMilestone } from '../utils/milestones';
 import { regionIdForContinent } from '../data/catalog';
 
@@ -54,5 +54,22 @@ describe('regionIdForContinent', () => {
       expect(regionIdForContinent(continent)).toBeTruthy();
     }
     expect(regionIdForContinent(undefined)).toBeUndefined();
+  });
+});
+
+describe('countByCountry', () => {
+  const entry = (code: string) => ({ code, source: 'gps' as const, date: '2026-01-01T00:00:00.000Z' });
+  const records = [
+    { countries: [entry('FI'), entry('EE')] },
+    { countries: [entry('FI')] },
+    { countries: [] },
+  ];
+
+  it('counts a species once in each of its countries', () => {
+    expect(Object.fromEntries(countByCountry(records))).toEqual({ FI: 2, EE: 1 });
+  });
+
+  it('counts species with no country', () => {
+    expect(countWithoutCountry(records)).toBe(1);
   });
 });
